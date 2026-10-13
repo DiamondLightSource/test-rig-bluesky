@@ -9,7 +9,6 @@ from bluesky.protocols import Movable
 from bluesky.utils import MsgGenerator
 from dodal.common import inject
 from dodal.devices.beamlines.b01_1.diodes import RGBDiodes
-from dodal.devices.current_amplifiers import EnzLocumRange
 from dodal.devices.motors import XYZStage
 from dodal.plans import spec_scan
 from ophyd_async.epics.adaravis import AravisDetector
@@ -38,7 +37,7 @@ LOGGER = logging.getLogger(__name__)
 spectroscopy_detector = inject("spectroscopy_detector")
 spectroscopy_diodes = inject("spectroscopy_diodes")
 pandabox = inject("pandabox")
-sample_stage = inject("spectroscopy_stage")
+sample_stage = inject("sample_stage")
 
 # The encoder entries map to specific axes, so despite the PandA being shared
 # hardware this list is spectroscopy's.
@@ -70,24 +69,15 @@ def spectroscopy(
     spectroscopy_diodes: RGBDiodes = spectroscopy_diodes,
     spec: Spec[Movable] | None = None,
     exposure_time: float = 0.1,
-    amplifier_range: EnzLocumRange | None = None,
+    fly: bool = True,
+    gain: str | None = None,
     metadata: dict[str, Any] | None = None,
     *,
     scan_type: ScanType,
 ) -> MsgGenerator[None]:
     """Do a spectroscopy scan, acquiring from the camera and the RGB diodes."""
-    # The range is only recorded once per scan, as configuration, so it must not
-    # change between points
-    scan_range = amplifier_range or (
-        yield from bps.rd(spectroscopy_diodes.amplifier.range)
-    )
-    if scan_range == EnzLocumRange.AUTO:
-        raise ValueError("The diode amplifier must be on a fixed range, not Auto")
-
-    if amplifier_range is not None:
-        yield from bps.abs_set(
-            spectroscopy_diodes.amplifier.range, amplifier_range, wait=True
-        )
+    if gain is not None:
+        yield from bps.abs_set(spectroscopy_diodes.gain, gain, wait=True)
 
     yield from load_settings(
         device=spectroscopy_detector,
