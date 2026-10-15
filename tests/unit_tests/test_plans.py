@@ -29,6 +29,7 @@ from test_rig_bluesky.plans import (
     serialize_spec,
     snapshot,
 )
+from test_rig_bluesky.spectroscopy_plans import spectroscopy
 
 
 @pytest.fixture
@@ -56,11 +57,6 @@ def sample_stage(run_engine: RunEngine) -> XYZStage:
 @pytest.fixture
 def pandabrick(run_engine: RunEngine) -> HDFPanda:
     return b01_1.pandabrick.build(connect_immediately=True, mock=True)
-
-
-@pytest.fixture
-def pandabox(run_engine: RunEngine) -> HDFPanda:
-    return b01_1.pandabox.build(connect_immediately=True, mock=True)
 
 
 @pytest.fixture
@@ -167,7 +163,7 @@ def test_serialize_spec_names_device_axes(sample_stage: XYZStage):
     ]
 
 
-async def test_spectroscopy_sets_amplifier_range(
+async def test_spectroscopy_with_diodes(
     run_engine: RunEngine,
     spectroscopy_detector: AravisDetector,
     sample_stage: XYZStage,
@@ -184,115 +180,14 @@ async def test_spectroscopy_sets_amplifier_range(
             pandabrick=pandabrick,
             spectroscopy_diodes=spectroscopy_diodes,
             amplifier_range=EnzLocumRange.RANGE_10NA,
-            scan_type=ScanType.STEP,
+            fly=False,
         )
     )
 
-    get_mock_put(spectroscopy_diodes.amplifier.range).assert_called_once_with(
-        EnzLocumRange.RANGE_10NA
+    assert (
+        await spectroscopy_diodes.amplifier.range.get_value()
+        == EnzLocumRange.RANGE_10NA
     )
+    assert "spectroscopy_diodes-red" in docs["event"][0]["data"]
     configuration = docs["descriptor"][0]["configuration"]["spectroscopy_diodes"]
     assert "spectroscopy_diodes-amplifier-range_max" in configuration["data"]
-
-
-def test_spectroscopy_rejects_auto_amplifier_range(
-    run_engine: RunEngine,
-    spectroscopy_detector: AravisDetector,
-    sample_stage: XYZStage,
-    spectroscopy_diodes: RGBDiodes,
-):
-    set_mock_value(spectroscopy_diodes.amplifier.range, EnzLocumRange.AUTO)
-
-    with pytest.raises(ValueError, match="Auto"):
-        run_engine(
-            spectroscopy(
-                spectroscopy_detector=spectroscopy_detector,
-                sample_stage=sample_stage,
-                spectroscopy_diodes=spectroscopy_diodes,
-                scan_type=ScanType.STEP,
-            )
-        )
-
-
-def test_fly_scan_rejects_pandabox_without_diodes(
-    run_engine: RunEngine,
-    spectroscopy_detector: AravisDetector,
-    sample_stage: XYZStage,
-    pandabox: HDFPanda,
-):
-    with pytest.raises(ValueError, match="pandabox was given without diodes"):
-        run_engine(
-            fly_scan(
-                Line(sample_stage.x, 0, 5, 5),
-                spectroscopy_detector,
-                pandabox=pandabox,
-            )
-        )
-
-
-def test_fly_scan_rejects_diodes_without_pandabox(
-    run_engine: RunEngine,
-    spectroscopy_detector: AravisDetector,
-    sample_stage: XYZStage,
-    spectroscopy_diodes: RGBDiodes,
-):
-    with pytest.raises(ValueError, match="diodes were given without pandabox"):
-        run_engine(
-            fly_scan(
-                Line(sample_stage.x, 0, 5, 5),
-                spectroscopy_detector,
-                diodes=spectroscopy_diodes,
-            )
-        )
-
-
-def test_spectroscopy_fly_scan_uses_pandabox_and_diodes(
-    run_engine: RunEngine,
-    spectroscopy_detector: AravisDetector,
-    sample_stage: XYZStage,
-    pandabrick: HDFPanda,
-    pandabox: HDFPanda,
-    spectroscopy_diodes: RGBDiodes,
-):
-    with (
-        unittest.mock.patch(
-            "test_rig_bluesky.spectroscopy_plans.load_panda_settings",
-            return_value=iter(()),
-        ) as mock_load_panda_settings,
-        unittest.mock.patch(
-            "test_rig_bluesky.spectroscopy_plans.fly_scan", return_value=iter(())
-        ) as mock_fly_scan,
-    ):
-        run_engine(
-            spectroscopy(
-                spectroscopy_detector=spectroscopy_detector,
-                sample_stage=sample_stage,
-                pandabrick=pandabrick,
-                pandabox=pandabox,
-                spectroscopy_diodes=spectroscopy_diodes,
-                scan_type=ScanType.FLY,
-            )
-        )
-
-    mock_load_panda_settings.assert_called_once_with(
-        panda=pandabox,
-        design_name="pandabox_baseline",
-        whitelist_pvs=PANDABOX_WHITELIST,
-    )
-    mock_fly_scan.assert_called_once()
-    called_kwargs = mock_fly_scan.call_args.kwargs
-    assert called_kwargs["pandabox"] is pandabox
-    assert called_kwargs["diodes"] is spectroscopy_diodes
-
-
-def test_pandabox_baseline_captures_diodes_under_their_names(
-    spectroscopy_diodes: RGBDiodes,
-):
-    baseline = (
-        Path(test_rig_bluesky.__file__).parent / "baselines/pandabox_baseline.yaml"
-    )
-    datasets = yaml.safe_load(baseline.read_text())
-
-    assert datasets["fmc_in.val5_dataset"] == spectroscopy_diodes.red.name
-    assert datasets["fmc_in.val6_dataset"] == spectroscopy_diodes.green.name
-    assert datasets["fmc_in.val7_dataset"] == spectroscopy_diodes.blue.name
