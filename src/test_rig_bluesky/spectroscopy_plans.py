@@ -24,7 +24,6 @@ from ophyd_async.fastcs.panda import HDFPanda
 from scanspec.specs import Line, Spec
 
 from .plans import (
-    ScanType,
     fly_scan,
     load_panda_settings,
     load_settings,
@@ -77,6 +76,14 @@ def spectroscopy(
     scan_type: ScanType,
 ) -> MsgGenerator[None]:
     """Do a spectroscopy scan, acquiring from the camera and the RGB diodes."""
+    # The range is only recorded once per scan, as configuration, so it must not
+    # change between points
+    scan_range = amplifier_range or (
+        yield from bps.rd(spectroscopy_diodes.amplifier.range)
+    )
+    if scan_range == EnzLocumRange.AUTO:
+        raise ValueError("The diode amplifier must be on a fixed range, not Auto")
+
     if amplifier_range is not None:
         yield from bps.abs_set(
             spectroscopy_diodes.amplifier.range, amplifier_range, wait=True
@@ -166,12 +173,9 @@ def spectroscopy(
 
     if scan_type == ScanType.FLY:
         LOGGER.info("Performing a fly scan.")
-        # Captures the diodes alongside the camera
-        yield from load_panda_settings(
-            panda=pandabox,
-            design_name="pandabox_baseline",
-            whitelist_pvs=PANDABOX_WHITELIST,
-        )
+        # Captures the diodes' per-frame means under the same names as the step
+        # scan's readings
+        yield from load_panda_settings(panda=pandabox, design_name="pandabox_baseline")
         yield from fly_scan(
             spec,
             spectroscopy_detector,
