@@ -172,9 +172,12 @@ def spectroscopy(
 
     if scan_type == ScanType.FLY:
         LOGGER.info("Performing a fly scan.")
-        # Captures the diodes' per-frame means under the same names as the step
-        # scan's readings
-        yield from load_panda_settings(panda=pandabox, design_name="pandabox_baseline")
+        # Captures the diodes alongside the camera
+        yield from load_panda_settings(
+            panda=pandabox,
+            design_name="pandabox_baseline",
+            whitelist_pvs=PANDABOX_WHITELIST,
+        )
         yield from fly_scan(
             spec,
             spectroscopy_detector,
