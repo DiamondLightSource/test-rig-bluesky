@@ -11,7 +11,6 @@ from bluesky.plans import count
 from bluesky.protocols import Movable
 from bluesky.utils import MsgGenerator
 from dodal.common import inject
-from dodal.devices.beamlines.b01_1.flip_mirror import FlipMirror
 from dodal.devices.motors import XThetaStage
 from dodal.plans import spec_scan
 from ophyd_async.core import DetectorTrigger
@@ -28,8 +27,6 @@ LOGGER = logging.getLogger(__name__)
 # pmac and pandabrick come from plans.py
 detector = inject("tomography_detector")
 stage = inject("tomography_stage")
-tomography_flip_mirror = inject("tomography_flip_mirror")
-spectroscopy_flip_mirror = inject("spectroscopy_flip_mirror")
 
 
 class ImageType(StrEnum):
@@ -88,8 +85,8 @@ DETECTOR_WHITELIST = [
 ]
 
 STAGE_WHITELIST = [
-    "theta-acceleration_time",
-    "theta-velocity",
+    "acceleration_time",
+    "velocity",
 ]
 
 # TODO: confirm which PandA encoder input the rotation axis is wired to.
@@ -120,11 +117,13 @@ def _setup_detector(
     )
 
 
-def _move_for(
-    image_type: ImageType,
-    stage: XThetaStage,
-    tomography_flip_mirror: FlipMirror,
-    spectroscopy_flip_mirror: FlipMirror,
+# @attach_data_session_metadata_decorator()
+def darks_flats(
+    light_source: LightSource,
+    detector: AravisDetector = detector,
+    num_images: int = 20,
+    exposure_time: float = 0.1,
+    metadata: dict[str, Any] | None = None,
 ) -> MsgGenerator[None]:
     """Move the sample and mirrors into place for this type of image."""
     sample_x, light_on = SAMPLE_X_AND_LIGHT[image_type]
@@ -154,33 +153,41 @@ def _collect_calibration(
         yield from count(
             [detector], num=num_images, md={**metadata, IMAGE_KEY: image_type.value}
         )
-    )
+
+    yield from _setup_detector(detector, exposure_time)
+
+    yield from count([detector], num=num_images, md=run_metadata)
 
 
-def _collect_projections(
-    spec: Spec[Movable],
-    detector: AravisDetector,
-    stage: XThetaStage,
-    tomography_flip_mirror: FlipMirror,
-    spectroscopy_flip_mirror: FlipMirror,
-    pmac: PmacIO,
-    pandabrick: HDFPanda,
-    exposure_time: float,
-    metadata: dict[str, Any],
+def tomography(
+    light_source: LightSource,
+    detector: AravisDetector = detector,
+    stage: XThetaStage = stage,
+    pmac: PmacIO = pmac,
+    pandabrick: HDFPanda = pandabrick,
+    exposure_time: float = 0.1,
+    spec: Spec[Movable] | None = None,
+    metadata: dict[str, Any] | None = None,
+    *,
     scan_type: ScanType,
 ) -> MsgGenerator[None]:
-    """Collect projections over spec, by fly or step scan."""
-    # ---- move sample in, light on --------------------------------------------
-    yield from _move_for(
-        ImageType.PROJECTION, stage, tomography_flip_mirror, spectroscopy_flip_mirror
+    """Do a tomography scan."""
+    yield from _setup_detector(detector, exposure_time)
+
+    yield from load_settings(
+        device=stage,
+        design_name="tomography_stage_baseline",
+        whitelist_pvs=STAGE_WHITELIST,
     )
 
-    # ---- build metadata ------------------------------------------------------
-    metadata = {
-        **metadata,
-        IMAGE_KEY: ImageType.PROJECTION.value,
-        "spec": serialize_spec(spec),
-    }
+    # One projection per degree over a full rotation
+    spec = spec or Line(stage, 0, 359, 360)  # type: ignore
+
+    if metadata is None:
+        metadata = {}
+    metadata["spec"] = serialize_spec(spec)
+    # Tells the workflow which calibration images belong with these projections.
+    metadata[LIGHT_SOURCE_KEY] = light_source.value
 
     if scan_type == ScanType.FLY:
         # ---- fly scan --------------------------------------------------------
@@ -191,9 +198,9 @@ def _collect_projections(
             pmac=pmac,
             pandabrick=pandabrick,
             exposure_time=exposure_time,
-            detector_deadtime=ALVIUM_DETECTOR_DEADTIME,
+            detector_deadtime=MAKO_DETECTOR_DEADTIME,
             detector_trigger=DETECTOR_TRIGGER,
-            pandabrick_whitelist=PANDA_WHITELIST,
+            panda_whitelist=PANDA_WHITELIST,
             plan_name="tomography_fly_scan",
             metadata=metadata,
         )
@@ -282,10 +289,9 @@ def tomography(
 
 
 def demo_tomography(
+    light_source: LightSource,
     detector: AravisDetector = detector,
     stage: XThetaStage = stage,
-    tomography_flip_mirror: FlipMirror = tomography_flip_mirror,
-    spectroscopy_flip_mirror: FlipMirror = spectroscopy_flip_mirror,
     pmac: PmacIO = pmac,
     pandabrick: HDFPanda = pandabrick,
     number_of_projections: NumProjections = 360,
@@ -303,20 +309,26 @@ def demo_tomography(
     # ---- define projections --------------------------------------------------
     angular_step = angular_range / number_of_projections
     last_angle = start_angle + angular_range - angular_step
-    spec = Line(stage.theta, start_angle, last_angle, number_of_projections)  # type: ignore
+    spec = Line(stage, start_angle, last_angle, number_of_projections)  # type: ignore
 
     # ---- move to start -------------------------------------------------------
     # PMAC handles the run-up, but move to the nominal start first so a failure
     # here is reported before the trajectory is built.
-    yield from bps.mv(stage.theta, start_angle, group="initial_move")
+    yield from bps.mv(stage, start_angle, group="initial_move")
+
+    def wind_back() -> MsgGenerator[None]:
+        # unwind to leave the stage where the next scan expects it.
+        # currently this winds back the full rotation but should look
+        # into changing it so that we just advance one step to the
+        # beginning again and reset the angle to 0?
+        yield from bps.mv(stage, start_angle, group="wind_back")
 
     # ---- run tomography, then wind back --------------------------------------
     yield from bpp.finalize_wrapper(
         tomography(
+            light_source,
             detector=detector,
             stage=stage,
-            tomography_flip_mirror=tomography_flip_mirror,
-            spectroscopy_flip_mirror=spectroscopy_flip_mirror,
             pmac=pmac,
             pandabrick=pandabrick,
             exposure_time=exposure_time,
