@@ -242,9 +242,9 @@ def test_spectroscopy_datasets(
     data_keys = [resource.get("data_key") for resource in docs["stream_resource"]]
     assert data_keys == ["spectroscopy_detector", "BlueTotal", "GreenTotal", "RedTotal"]
     assert docs["event"][0]["data"] == {
-        "sample_stage-x": 0.0,
-        "sample_stage-y": 0.0,
-        "sample_stage-z": 0.0,
+        "spectroscopy_stage-x": 0.0,
+        "spectroscopy_stage-y": 0.0,
+        "spectroscopy_stage-z": 0.0,
         "spectroscopy_diodes-red": 0,
         "spectroscopy_diodes-green": 0,
         "spectroscopy_diodes-blue": 0,
