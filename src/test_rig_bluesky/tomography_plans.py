@@ -1,20 +1,21 @@
 """Bluesky plans for tomography experiments."""
 
+import asyncio
 import logging
-from enum import StrEnum
+from collections.abc import Callable, Sequence
 from typing import Annotated, Any
 from uuid import uuid4
 
 import bluesky.plan_stubs as bps
 import bluesky.preprocessors as bpp
 from bluesky.plans import count
-from bluesky.protocols import Movable
+from bluesky.protocols import Movable, Readable
 from bluesky.utils import MsgGenerator
 from dodal.common import inject
 from dodal.devices.beamlines.b01_1.flip_mirror import FlipMirror
 from dodal.devices.motors import XThetaStage
 from dodal.plans import spec_scan
-from ophyd_async.core import DetectorTrigger
+from ophyd_async.core import AsyncStatus, DetectorTrigger, Device, Reference, StrictEnum
 from ophyd_async.epics.adaravis import AravisDetector
 from ophyd_async.epics.pmac import PmacIO
 from ophyd_async.fastcs.panda import HDFPanda
@@ -25,42 +26,221 @@ from .plans import ScanType, fly_scan, load_settings, pandabrick, pmac, serializ
 
 LOGGER = logging.getLogger(__name__)
 
-# pmac and pandabrick come from plans.py
-detector = inject("tomography_detector")
-stage = inject("tomography_stage")
-tomography_flip_mirror = inject("tomography_flip_mirror")
-spectroscopy_flip_mirror = inject("spectroscopy_flip_mirror")
+
+# ======================================================================================
+# MOVING TO DODAL
+# ======================================================================================
 
 
-class ImageType(StrEnum):
-    """What a run of images is, so the reconstruction workflow can tell them apart."""
+class ImageType(StrictEnum):
+    """Type of images, so the reconstruction workflow can tell them apart."""
 
     DARK = "dark"
     FLAT = "flat"
     PROJECTION = "projection"
 
 
-# The Alvium's trigger input is the Line0 GPIO
-DETECTOR_TRIGGER_SOURCE = "Line0"
-# Metadata key holding the run's ImageType
+class TomographyState(Device, Movable[ImageType]):
+    """Moves the rig into the configuration for taking each type of image.
+
+    Darks: sample out, tomography flip mirror out.
+    Flats: sample out, tomography flip mirror in.
+    Projections: sample in, tomography flip mirror in.
+    The spectroscopy flip mirror is always out.
+
+    The sample's "in" and "out" positions are given by the caller, as stage x
+    positions in mm.
+    """
+
+    def __init__(
+        self,
+        stage: XThetaStage,
+        tomography_flip_mirror: FlipMirror,
+        spectroscopy_flip_mirror: FlipMirror,
+        sample_in_h: float,
+        sample_out_h: float,
+        name: str = "",
+    ):
+        self._sample_in_h = sample_in_h
+        self._sample_out_h = sample_out_h
+
+        self._stage = Reference(stage)
+        self._tomography_flip_mirror = Reference(tomography_flip_mirror)
+        self._spectroscopy_flip_mirror = Reference(spectroscopy_flip_mirror)
+        super().__init__(name=name)
+
+    @AsyncStatus.wrap
+    async def set(self, image_type: ImageType) -> None:
+
+        match image_type:
+            case ImageType.DARK:
+                sample_h = self._sample_out_h
+                light_on = False
+
+            case ImageType.FLAT:
+                sample_h = self._sample_out_h
+                light_on = True
+
+            case ImageType.PROJECTION:
+                sample_h = self._sample_in_h
+                light_on = True
+
+            case _:
+                raise ValueError(f"Unknown image type: {image_type!r}")
+
+        await asyncio.gather(
+            self._stage().x.set(sample_h),
+            self._tomography_flip_mirror().set(light_on),
+            self._spectroscopy_flip_mirror().set(False),
+        )
+
+
+# ======================================================================================
+# GENERIC LIBRARY FILES
+# ======================================================================================
+
+# Metadata key holding the run's ImageType, as its readable string value
+IMAGE_TYPE_KEY = "image_type"
+# Metadata key holding the run's NeXus NXtomo image_key, the integer that
+# tomography reconstruction software uses to tell the image types apart
 IMAGE_KEY = "image_key"
+NXTOMO_IMAGE_KEYS: dict[ImageType, int] = {
+    ImageType.PROJECTION: 0,
+    ImageType.FLAT: 1,
+    ImageType.DARK: 2,
+}
 # Shared by the darks, flats and projections runs of one tomography scan
 GROUP_KEY = "tomography_group"
-# Recorded on the projections run, pointing at its calibration runs
+# Recorded on the projections run, pointing at the calibration runs taken before
+# it
 DARKS_UID_KEY = "darks_uid"
 FLATS_UID_KEY = "flats_uid"
 
-# Tomography stage x positions, in mm
-SAMPLE_OUT_X = 40.0  # TODO: placeholder, sample out of the field of view for flats
-SAMPLE_IN_X = 0.0  # TODO: placeholder, sample back in the field of view
+# Acquires the projections as one run, given the metadata to put on it
+AcquireProjections = Callable[[dict[str, Any]], MsgGenerator[None]]
 
-# Where the sample sits and whether the tomography light is on for each image type.
-# The spectroscopy mirror is always flipped out of the way.
-SAMPLE_X_AND_LIGHT: dict[ImageType, tuple[float, bool]] = {
-    ImageType.DARK: (SAMPLE_OUT_X, False),
-    ImageType.FLAT: (SAMPLE_OUT_X, True),
-    ImageType.PROJECTION: (SAMPLE_IN_X, True),
-}
+
+def _tomography(
+    detector: Readable,
+    state: Movable[ImageType],
+    acquire_projections: AcquireProjections | None = None,
+    *,
+    num_darks: int | None = None,
+    num_flats: int | None = None,
+    order: Sequence[ImageType] = (ImageType.DARK, ImageType.FLAT, ImageType.PROJECTION),
+    metadata: dict[str, Any] | None = None,
+) -> MsgGenerator[None]:
+    """Take each image type in order, as separate runs sharing a group key.
+
+    Args:
+        detector: Read for the darks and flats.
+        state: Moved to each image type before its images are taken.
+        acquire_projections: Called once the state is at PROJECTION, with the
+            metadata for the projections run. None skips projections entirely,
+            including the state move.
+        num_darks: Number of darks. None skips darks entirely, including the
+            state move.
+        num_flats: Number of flats. None skips flats entirely, including the
+            state move.
+        order: The order to take the image types in. It also filters them: an
+            image type left out of order is not taken.
+        metadata: Added to every run. IMAGE_TYPE_KEY, IMAGE_KEY and GROUP_KEY are
+            set by this plan and replace any value given for them here, as do
+            DARKS_UID_KEY and FLATS_UID_KEY on the projections run when those
+            images are taken.
+    """
+    _validate(acquire_projections, num_darks, num_flats, order)
+
+    shared_metadata = {**(metadata or {}), GROUP_KEY: str(uuid4())}
+    calibration = {
+        ImageType.DARK: (num_darks, DARKS_UID_KEY),
+        ImageType.FLAT: (num_flats, FLATS_UID_KEY),
+    }
+    calibration_uids: dict[str, str] = {}
+
+    for image_type in order:
+        match image_type:
+            case ImageType.PROJECTION:
+                if acquire_projections is None:
+                    continue
+                yield from _move_to(state, image_type)
+                yield from acquire_projections(
+                    {
+                        **shared_metadata,
+                        **_image_metadata(image_type),
+                        **calibration_uids,
+                    }
+                )
+
+            case ImageType.DARK | ImageType.FLAT:
+                num_images, uid_key = calibration[image_type]
+                if num_images is None:
+                    continue
+                LOGGER.info("Collecting %d %s images.", num_images, image_type.value)
+                yield from _move_to(state, image_type)
+                calibration_uids[uid_key] = yield from count(
+                    [detector],
+                    num=num_images,
+                    md={**shared_metadata, **_image_metadata(image_type)},
+                )
+
+
+def _validate(
+    acquire_projections: AcquireProjections | None,
+    num_darks: int | None,
+    num_flats: int | None,
+    order: Sequence[ImageType],
+) -> None:
+    """Raise ValueError if _tomography's arguments do not describe a valid scan."""
+    for name, num in (("num_darks", num_darks), ("num_flats", num_flats)):
+        if num is not None and num < 1:
+            raise ValueError(f"{name} must be at least 1, or None to skip; got {num}")
+    if len(set(order)) != len(order):
+        raise ValueError(f"order must not repeat an image type; got {order}")
+    collected = {
+        ImageType.DARK: num_darks is not None,
+        ImageType.FLAT: num_flats is not None,
+        ImageType.PROJECTION: acquire_projections is not None,
+    }
+    if not any(collected[image_type] for image_type in order):
+        raise ValueError(
+            "Nothing to collect: give num_darks, num_flats or acquire_projections "
+            f"for at least one image type in order {order}"
+        )
+
+
+def _image_metadata(image_type: ImageType) -> dict[str, Any]:
+    """The metadata that says which type of image a run holds."""
+    return {
+        IMAGE_TYPE_KEY: image_type.value,
+        IMAGE_KEY: NXTOMO_IMAGE_KEYS[image_type],
+    }
+
+
+def _move_to(state: Movable[ImageType], image_type: ImageType) -> MsgGenerator[None]:
+    yield from bps.mv(state, image_type, group=f"move_to_{image_type.value}")
+
+
+# ======================================================================================
+# ViSR tomography_plans.py
+# ======================================================================================
+
+detector = inject("tomography_detector")
+stage = inject("tomography_stage")
+tomography_flip_mirror = inject("tomography_flip_mirror")
+spectroscopy_flip_mirror = inject("spectroscopy_flip_mirror")
+
+# Tomography stage x positions, in mm
+SAMPLE_OUT_H = 40.0  # TODO: placeholder, sample out of the field of view
+SAMPLE_IN_H = 0.0  # TODO: placeholder, sample back in the field of view
+
+# The Alvium's trigger input is the Line0 GPIO
+DETECTOR_TRIGGER_SOURCE = "Line0"
+
+START_ANGLE = 0.0  # degrees
+ANGULAR_RANGE = 360.0  # degrees
+NUM_DARKS: int | None = None  # None takes no darks
+NUM_FLATS: int | None = None  # None takes no flats
 
 MIN_PROJECTIONS = 30
 MAX_PROJECTIONS = 1440
@@ -73,7 +253,6 @@ NumProjections = Annotated[
         description=("Number of projections over the angular range"),
     ),
 ]
-
 
 # TODO: conservative estimates for now
 ALVIUM_ACQUIRE_PERIOD_PAD = 25e-3
@@ -94,7 +273,6 @@ STAGE_WHITELIST = [
     "theta-velocity",
 ]
 
-# TODO: confirm which PandA encoder input the rotation axis is wired to.
 PANDA_WHITELIST = ["incenc-8-val_dataset"]
 
 
@@ -122,95 +300,16 @@ def _setup_detector(
     )
 
 
-def _move_for(
-    image_type: ImageType,
+def _projection_spec(
     stage: XThetaStage,
-    tomography_flip_mirror: FlipMirror,
-    spectroscopy_flip_mirror: FlipMirror,
-) -> MsgGenerator[None]:
-    """Move the sample and mirrors into place for this type of image."""
-    sample_x, light_on = SAMPLE_X_AND_LIGHT[image_type]
-    yield from bps.mv(
-        *(stage.x, sample_x),
-        *(spectroscopy_flip_mirror, False),
-        *(tomography_flip_mirror, light_on),
-        group=f"move_for_{image_type.value}",
-    )
-
-
-def _collect_calibration(
-    image_type: ImageType,
-    num_images: int,
-    detector: AravisDetector,
-    stage: XThetaStage,
-    tomography_flip_mirror: FlipMirror,
-    spectroscopy_flip_mirror: FlipMirror,
-    metadata: dict[str, Any],
-) -> MsgGenerator[str]:
-    """Collect dark or flat images, returning the run's uid."""
-    LOGGER.info("Collecting %d %s images.", num_images, image_type.value)
-    yield from _move_for(
-        image_type, stage, tomography_flip_mirror, spectroscopy_flip_mirror
-    )
-    return (
-        yield from count(
-            [detector], num=num_images, md={**metadata, IMAGE_KEY: image_type.value}
-        )
-    )
-
-
-def _collect_projections(
-    spec: Spec[Movable],
-    detector: AravisDetector,
-    stage: XThetaStage,
-    tomography_flip_mirror: FlipMirror,
-    spectroscopy_flip_mirror: FlipMirror,
-    pmac: PmacIO,
-    pandabrick: HDFPanda,
-    exposure_time: float,
-    metadata: dict[str, Any],
-    scan_type: ScanType,
-) -> MsgGenerator[None]:
-    """Collect projections over spec, by fly or step scan."""
-    # ---- move sample in, light on --------------------------------------------
-    yield from _move_for(
-        ImageType.PROJECTION, stage, tomography_flip_mirror, spectroscopy_flip_mirror
-    )
-
-    # ---- build metadata ------------------------------------------------------
-    metadata = {
-        **metadata,
-        IMAGE_KEY: ImageType.PROJECTION.value,
-        "spec": serialize_spec(spec),
-    }
-
-    if scan_type == ScanType.FLY:
-        # ---- fly scan --------------------------------------------------------
-        LOGGER.info("Performing a tomography fly scan.")
-        yield from fly_scan(
-            spec,
-            detector,
-            pmac=pmac,
-            pandabrick=pandabrick,
-            exposure_time=exposure_time,
-            detector_deadtime=ALVIUM_DETECTOR_DEADTIME,
-            detector_trigger=DETECTOR_TRIGGER,
-            detector_trigger_source=DETECTOR_TRIGGER_SOURCE,
-            pandabrick_whitelist=PANDA_WHITELIST,
-            plan_name="tomography_fly_scan",
-            metadata=metadata,
-        )
-    elif scan_type == ScanType.STEP:
-        # ---- step scan -------------------------------------------------------
-        LOGGER.info("Performing a tomography step scan.")
-        yield from spec_scan(
-            {detector, stage},
-            spec,  # type: ignore
-            metadata=metadata,
-        )
-    else:
-        # ---- unsupported scan type -------------------------------------------
-        raise ValueError(f"Unsupported scan type: {scan_type}")
+    number_of_projections: int,
+    angular_range: float,
+    start_angle: float,
+) -> Spec[Movable]:
+    """number_of_projections evenly spaced over angular_range from start_angle."""
+    angular_step = angular_range / number_of_projections
+    last_angle = start_angle + angular_range - angular_step
+    return Line(stage.theta, start_angle, last_angle, number_of_projections)  # type: ignore
 
 
 def _wind_back(stage: XThetaStage, start_angle: float) -> MsgGenerator[None]:
@@ -221,69 +320,6 @@ def _wind_back(stage: XThetaStage, start_angle: float) -> MsgGenerator[None]:
     yield from bps.mv(stage.theta, start_angle, group="wind_back")
 
 
-def tomography(
-    detector: AravisDetector = detector,
-    stage: XThetaStage = stage,
-    tomography_flip_mirror: FlipMirror = tomography_flip_mirror,
-    spectroscopy_flip_mirror: FlipMirror = spectroscopy_flip_mirror,
-    pmac: PmacIO = pmac,
-    pandabrick: HDFPanda = pandabrick,
-    exposure_time: float = 0.1,
-    spec: Spec[Movable] | None = None,
-    num_calibration_images: int = 3,
-    metadata: dict[str, Any] | None = None,
-    *,
-    scan_type: ScanType,
-) -> MsgGenerator[None]:
-    """Do a tomography scan: darks, then flats with the sample out, then projections."""
-    # ---- set up detector and stage -------------------------------------------
-    yield from _setup_detector(detector, exposure_time)
-    yield from load_settings(
-        device=stage,
-        design_name="tomography_stage_baseline",
-        whitelist_pvs=STAGE_WHITELIST,
-    )
-
-    # ---- define scan ---------------------------------------------------------
-    # One projection per degree over a full rotation
-    spec = spec or Line(stage.theta, 0, 359, 360)  # type: ignore
-    shared_metadata = {**(metadata or {}), GROUP_KEY: str(uuid4())}
-    mirrors = (tomography_flip_mirror, spectroscopy_flip_mirror)
-
-    # ---- collect darks -------------------------------------------------------
-    darks_uid = yield from _collect_calibration(
-        ImageType.DARK,
-        num_calibration_images,
-        detector,
-        stage,
-        *mirrors,
-        shared_metadata,
-    )
-
-    # ---- collect flats -------------------------------------------------------
-    flats_uid = yield from _collect_calibration(
-        ImageType.FLAT,
-        num_calibration_images,
-        detector,
-        stage,
-        *mirrors,
-        shared_metadata,
-    )
-
-    # ---- collect projections -------------------------------------------------
-    yield from _collect_projections(
-        spec,
-        detector,
-        stage,
-        *mirrors,
-        pmac,
-        pandabrick,
-        exposure_time,
-        {**shared_metadata, DARKS_UID_KEY: darks_uid, FLATS_UID_KEY: flats_uid},
-        scan_type,
-    )
-
-
 def demo_tomography(
     detector: AravisDetector = detector,
     stage: XThetaStage = stage,
@@ -292,40 +328,94 @@ def demo_tomography(
     pmac: PmacIO = pmac,
     pandabrick: HDFPanda = pandabrick,
     number_of_projections: NumProjections = 360,
-    angular_range: float = 360.0,
-    start_angle: float = 0.0,
     exposure_time: float = 0.1,
     metadata: dict[str, Any] | None = None,
     *,
     scan_type: ScanType,
 ) -> MsgGenerator[None]:
-    """Tomography plan intended for use in Visr demonstrations to visitors.
-    Takes darks and flats, then number_of_projections evenly spaced over
-    angular_range from start_angle, then winds the stage back to start_angle."""
+    """Tomography scan for ViSR demonstrations to visitors.
 
-    # ---- define projections --------------------------------------------------
-    angular_step = angular_range / number_of_projections
-    last_angle = start_angle + angular_range - angular_step
-    spec = Line(stage.theta, start_angle, last_angle, number_of_projections)  # type: ignore
+    Takes any darks and flats, then rotates the sample through a full turn taking
+    number_of_projections evenly spaced projections. Afterwards the rotation stage
+    is wound back to its start angle, whether the scan succeeded or failed.
 
-    # ---- move to start -------------------------------------------------------
-    # PMAC handles the run-up, but move to the nominal start first so a failure
-    # here is reported before the trajectory is built.
-    yield from bps.mv(stage.theta, start_angle, group="initial_move")
+    Args:
+        number_of_projections: Number of projections over the full turn, from 30
+            to 1440.
+        exposure_time: Time per projection, in seconds. In a fly scan this is the
+            time per frame, and the detector exposes for it minus the detector
+            deadtime; darks and flats are exposed for the same time as the
+            projections.
+        metadata: Added to every run.
+        scan_type: FLY rotates continuously, triggering the detector as it goes.
+            STEP stops at each angle to take each projection.
+    """
+    # ---- build the rig's state -----------------------------------------------
+    state = TomographyState(
+        stage,
+        tomography_flip_mirror,
+        spectroscopy_flip_mirror,
+        sample_in_h=SAMPLE_IN_H,
+        sample_out_h=SAMPLE_OUT_H,
+        name="tomography_state",
+    )
+
+    # ---- set up detector and stage -------------------------------------------
+    detector_exposure = (
+        exposure_time - ALVIUM_DETECTOR_DEADTIME
+        if scan_type == ScanType.FLY
+        else exposure_time
+    )
+    yield from _setup_detector(detector, detector_exposure)
+    yield from load_settings(
+        device=stage,
+        design_name="tomography_stage_baseline",
+        whitelist_pvs=STAGE_WHITELIST,
+    )
+
+    # ---- define projections and move to start --------------------------------
+    spec = _projection_spec(stage, number_of_projections, ANGULAR_RANGE, START_ANGLE)
+    yield from bps.mv(stage.theta, START_ANGLE, group="initial_move")
+
+    # ---- define how projections are acquired ---------------------------------
+    def acquire_projections(run_metadata: dict[str, Any]) -> MsgGenerator[None]:
+        """Acquire projections over spec, by fly or step scan."""
+        run_metadata = {**run_metadata, "spec": serialize_spec(spec)}
+
+        if scan_type == ScanType.FLY:
+            LOGGER.info("Performing a tomography fly scan.")
+            yield from fly_scan(
+                spec,
+                detector,
+                pmac=pmac,
+                pandabrick=pandabrick,
+                exposure_time=exposure_time,
+                detector_deadtime=ALVIUM_DETECTOR_DEADTIME,
+                detector_trigger=DETECTOR_TRIGGER,
+                detector_trigger_source=DETECTOR_TRIGGER_SOURCE,
+                pandabrick_whitelist=PANDA_WHITELIST,
+                plan_name="tomography_fly_scan",
+                metadata=run_metadata,
+            )
+        elif scan_type == ScanType.STEP:
+            LOGGER.info("Performing a tomography step scan.")
+            yield from spec_scan(
+                {detector, stage},
+                spec,  # type: ignore
+                metadata=run_metadata,
+            )
+        else:
+            raise ValueError(f"Unsupported scan type: {scan_type}")
 
     # ---- run tomography, then wind back --------------------------------------
     yield from bpp.finalize_wrapper(
-        tomography(
-            detector=detector,
-            stage=stage,
-            tomography_flip_mirror=tomography_flip_mirror,
-            spectroscopy_flip_mirror=spectroscopy_flip_mirror,
-            pmac=pmac,
-            pandabrick=pandabrick,
-            exposure_time=exposure_time,
-            spec=spec,
+        _tomography(
+            detector,
+            state,
+            acquire_projections,
+            num_darks=NUM_DARKS,
+            num_flats=NUM_FLATS,
             metadata=metadata,
-            scan_type=scan_type,
         ),
-        _wind_back(stage, start_angle),
+        _wind_back(stage, START_ANGLE),
     )
