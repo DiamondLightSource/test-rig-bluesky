@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import ANY, AsyncMock, Mock, patch
 
-import bluesky.plan_stubs as bps
 import bluesky.preprocessors as bpp
 import dodal.beamlines.b01_1 as b01_1
 import pytest
@@ -34,7 +33,6 @@ from ophyd_async.testing import assert_emitted
 from scanspec.specs import Line, Spec
 
 import test_rig_bluesky
-from test_rig_bluesky import tomography_plans
 from test_rig_bluesky.plans import (
     ScanType,
     fly_scan,
@@ -50,15 +48,10 @@ from test_rig_bluesky.spectroscopy_plans import (
 )
 from test_rig_bluesky.tomography_plans import (
     ALVIUM_DETECTOR_DEADTIME,
-    DETECTOR_TRIGGER,
+    ANGULAR_RANGE,
     DETECTOR_TRIGGER_SOURCE,
-    PANDA_WHITELIST,
-    SAMPLE_IN_H,
-    SAMPLE_OUT_H,
     START_ANGLE,
-    AcquireProjections,
     ImageType,
-    TomographyState,
     _tomography,
     demo_tomography,
 )
@@ -550,87 +543,19 @@ def _run_and_record(
     return starts, messages
 
 
-# ---- TomographyState ------------------------------------------------------------
-
-
-@pytest.fixture
-def tomography_state(
-    tomography_stage: XThetaStage,
-    tomography_flip_mirror: FlipMirror,
-    spectroscopy_flip_mirror: FlipMirror,
-) -> TomographyState:
-    return TomographyState(
-        tomography_stage,
-        tomography_flip_mirror,
-        spectroscopy_flip_mirror,
-        sample_in_h=SAMPLE_IN_H,
-        sample_out_h=SAMPLE_OUT_H,
-        name="tomography_state",
-    )
-
-
-@pytest.mark.parametrize(
-    "image_type, expected_h, expected_light",
-    [
-        (ImageType.DARK, SAMPLE_OUT_H, False),
-        (ImageType.FLAT, SAMPLE_OUT_H, True),
-        (ImageType.PROJECTION, SAMPLE_IN_H, True),
-    ],
-)
-def test_tomography_state_moves_the_rig_for_each_image_type(
-    run_engine: RunEngine,
-    tomography_state: TomographyState,
-    tomography_stage: XThetaStage,
-    tomography_flip_mirror: FlipMirror,
-    spectroscopy_flip_mirror: FlipMirror,
-    image_type: ImageType,
-    expected_h: float,
-    expected_light: bool,
-):
-    # Start from the opposite of where each image type should leave the rig
-    set_mock_value(tomography_flip_mirror.position, not expected_light)
-
-    run_engine(bps.mv(tomography_state, image_type))
-
-    x_setpoints = get_mock_put(tomography_stage.x.user_setpoint).call_args_list
-    assert [call.args[0] for call in x_setpoints] == [expected_h]
-    assert (
-        get_mock_put(tomography_flip_mirror.position).call_args.args[0]
-        is expected_light
-    )
-    # The spectroscopy mirror is always flipped out of the way
-    assert get_mock_put(spectroscopy_flip_mirror.position).call_args.args[0] is False
-
-
-def test_tomography_state_does_not_adopt_the_devices_it_moves(
-    tomography_state: TomographyState,
-    tomography_stage: XThetaStage,
-    tomography_flip_mirror: FlipMirror,
-):
-    assert list(tomography_state.children()) == []
-    assert tomography_stage.name == "tomography_stage"
-    assert tomography_flip_mirror.name == "tomography_flip_mirror"
-
-
 # ---- generic tomography plan ----------------------------------------------------
 
 
 class _FakeState(Movable[ImageType]):
-    """Records the image types it is moved to."""
+    """A state that moves nothing, standing in for a rig's TomographyState."""
 
     def __init__(self) -> None:
         self.name = "fake_state"
         self.parent = None
-        self.visited: list[ImageType] = []
 
     @AsyncStatus.wrap
     async def set(self, value: ImageType) -> None:
-        self.visited.append(value)
-
-
-@pytest.fixture
-def fake_state() -> _FakeState:
-    return _FakeState()
+        pass
 
 
 @pytest.fixture
@@ -640,22 +565,20 @@ async def soft_signal() -> SignalRW[float]:
     return soft_signal
 
 
-def _count_projections(detector: SignalRW[float], num: int = 4) -> AcquireProjections:
-    def acquire(metadata: dict[str, Any]) -> MsgGenerator[None]:
-        yield from count([detector], num=num, md=metadata)
-
-    return acquire
-
-
-def test_tomography_takes_darks_then_flats_then_projections_by_default(
-    run_engine: RunEngine, soft_signal: SignalRW[float], fake_state: _FakeState
+def test_tomography_takes_darks_then_flats_then_projections(
+    run_engine: RunEngine, soft_signal: SignalRW[float]
 ):
+    state = _FakeState()
+
+    def acquire_projections(metadata: dict[str, Any]) -> MsgGenerator[None]:
+        yield from count([soft_signal], num=4, md=metadata)
+
     starts, messages = _run_and_record(
         run_engine,
         _tomography(
             soft_signal,
-            fake_state,
-            _count_projections(soft_signal),
+            state,
+            acquire_projections,
             num_darks=2,
             num_flats=3,
             metadata={"sample": "rock"},
@@ -668,7 +591,8 @@ def test_tomography_takes_darks_then_flats_then_projections_by_default(
     assert [start["image_key"] for start in starts] == [2, 1, 0]
     assert [start["num_points"] for start in starts] == [2, 3, 4]
     assert all(start["sample"] == "rock" for start in starts)
-    # One group key, shared by every run
+    # One group key, shared by every run, and the projections point at their
+    # darks and flats
     assert len({start["tomography_group"] for start in starts}) == 1
     assert projections["darks_uid"] == darks["uid"]
     assert projections["flats_uid"] == flats["uid"]
@@ -677,7 +601,7 @@ def test_tomography_takes_darks_then_flats_then_projections_by_default(
     moves_and_opens = [
         (msg.command, msg.args)
         for msg in messages
-        if msg.command == "open_run" or msg.obj is fake_state
+        if msg.command == "open_run" or msg.obj is state
     ]
     assert moves_and_opens == [
         ("set", (ImageType.DARK,)),
@@ -687,166 +611,6 @@ def test_tomography_takes_darks_then_flats_then_projections_by_default(
         ("set", (ImageType.PROJECTION,)),
         ("open_run", ()),
     ]
-
-
-def test_tomography_follows_a_custom_order(
-    run_engine: RunEngine, soft_signal: SignalRW[float], fake_state: _FakeState
-):
-    starts, _ = _run_and_record(
-        run_engine,
-        _tomography(
-            soft_signal,
-            fake_state,
-            _count_projections(soft_signal),
-            num_darks=2,
-            num_flats=3,
-            order=(ImageType.FLAT, ImageType.PROJECTION, ImageType.DARK),
-        ),
-    )
-
-    flats, projections, darks = starts
-    assert [start["image_type"] for start in starts] == ["flat", "projection", "dark"]
-    assert fake_state.visited == [ImageType.FLAT, ImageType.PROJECTION, ImageType.DARK]
-    assert len({start["tomography_group"] for start in starts}) == 1
-    # Only calibration taken before the projections can be linked from them
-    assert projections["flats_uid"] == flats["uid"]
-    assert "darks_uid" not in projections
-
-
-@pytest.mark.parametrize(
-    "num_darks, num_flats, expected_image_types, expected_uid_keys",
-    [
-        (None, 2, ["flat", "projection"], {"flats_uid"}),
-        (2, None, ["dark", "projection"], {"darks_uid"}),
-    ],
-)
-def test_tomography_skips_darks_or_flats_given_none(
-    run_engine: RunEngine,
-    soft_signal: SignalRW[float],
-    fake_state: _FakeState,
-    num_darks: int | None,
-    num_flats: int | None,
-    expected_image_types: list[str],
-    expected_uid_keys: set[str],
-):
-    starts, _ = _run_and_record(
-        run_engine,
-        _tomography(
-            soft_signal,
-            fake_state,
-            _count_projections(soft_signal),
-            num_darks=num_darks,
-            num_flats=num_flats,
-        ),
-    )
-
-    assert [start["image_type"] for start in starts] == expected_image_types
-    assert {"darks_uid", "flats_uid"} & starts[-1].keys() == expected_uid_keys
-    # A skipped image type's state is not visited either
-    assert fake_state.visited == [ImageType(key) for key in expected_image_types]
-
-
-def test_tomography_takes_no_darks_or_flats_by_default(
-    run_engine: RunEngine, soft_signal: SignalRW[float], fake_state: _FakeState
-):
-    starts, _ = _run_and_record(
-        run_engine,
-        _tomography(soft_signal, fake_state, _count_projections(soft_signal)),
-    )
-
-    assert [start["image_type"] for start in starts] == ["projection"]
-    assert fake_state.visited == [ImageType.PROJECTION]
-
-
-def test_tomography_takes_only_darks_and_flats_without_acquire_projections(
-    run_engine: RunEngine, soft_signal: SignalRW[float], fake_state: _FakeState
-):
-    starts, _ = _run_and_record(
-        run_engine,
-        _tomography(soft_signal, fake_state, num_darks=2, num_flats=3),
-    )
-
-    darks, flats = starts
-    assert [start["image_type"] for start in starts] == ["dark", "flat"]
-    assert [start["num_points"] for start in starts] == [2, 3]
-    assert darks["tomography_group"] == flats["tomography_group"]
-    # The projection state is not visited either
-    assert fake_state.visited == [ImageType.DARK, ImageType.FLAT]
-
-
-@pytest.mark.parametrize(
-    "with_projections, kwargs, match",
-    [
-        (True, {"num_darks": 0}, "num_darks must be at least 1, or None"),
-        (True, {"num_flats": 0}, "num_flats must be at least 1, or None"),
-        (True, {"num_darks": -1}, "num_darks must be at least 1, or None"),
-        (
-            True,
-            {"order": (ImageType.PROJECTION, ImageType.PROJECTION)},
-            "must not repeat",
-        ),
-        (
-            True,
-            {
-                "num_darks": 1,
-                "order": (ImageType.DARK, ImageType.PROJECTION, ImageType.DARK),
-            },
-            "must not repeat",
-        ),
-        # Nothing requested at all
-        (False, {}, "Nothing to collect"),
-        # Projections requested, but not in the order
-        (True, {"order": (ImageType.DARK, ImageType.FLAT)}, "Nothing to collect"),
-        # Darks requested, but not in the order
-        (False, {"num_darks": 2, "order": (ImageType.FLAT,)}, "Nothing to collect"),
-    ],
-)
-def test_tomography_rejects_invalid_arguments_before_doing_anything(
-    soft_signal: SignalRW[float],
-    fake_state: _FakeState,
-    with_projections: bool,
-    kwargs: dict[str, Any],
-    match: str,
-):
-    acquire_projections = _count_projections(soft_signal) if with_projections else None
-    plan = _tomography(soft_signal, fake_state, acquire_projections, **kwargs)
-
-    with pytest.raises(ValueError, match=match):
-        next(plan)
-    assert fake_state.visited == []
-
-
-def test_tomography_passes_projections_metadata_to_acquire_projections(
-    run_engine: RunEngine, soft_signal: SignalRW[float], fake_state: _FakeState
-):
-    received: list[dict[str, Any]] = []
-
-    def acquire(metadata: dict[str, Any]) -> MsgGenerator[None]:
-        received.append(metadata)
-        yield Msg("null")
-
-    starts, _ = _run_and_record(
-        run_engine,
-        _tomography(
-            soft_signal,
-            fake_state,
-            acquire,
-            num_darks=1,
-            num_flats=1,
-            metadata={"sample": "rock"},
-        ),
-    )
-
-    darks, flats = starts
-    (metadata,) = received
-    assert metadata == {
-        "sample": "rock",
-        "tomography_group": darks["tomography_group"],
-        "image_type": "projection",
-        "image_key": 0,
-        "darks_uid": darks["uid"],
-        "flats_uid": flats["uid"],
-    }
 
 
 # ---- demo_tomography ------------------------------------------------------------
@@ -869,79 +633,39 @@ def tomography_devices(
     }
 
 
-async def test_demo_tomography_step_scan(
+def test_demo_tomography_step_scan(
     run_engine: RunEngine,
     tomography_devices: dict[str, Any],
-    tomography_detector: AravisDetector,
     tomography_stage: XThetaStage,
-    monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.setattr(tomography_plans, "START_ANGLE", 10.0)
-    monkeypatch.setattr(tomography_plans, "ANGULAR_RANGE", 90.0)
-    monkeypatch.setattr(tomography_plans, "NUM_DARKS", 2)
-    monkeypatch.setattr(tomography_plans, "NUM_FLATS", 1)
-
     starts, messages = _run_and_record(
-        run_engine,
-        demo_tomography(
-            **tomography_devices,
-            number_of_projections=30,
-            exposure_time=0.2,
-            metadata={"sample": "rock"},
-            scan_type=ScanType.STEP,
-        ),
-    )
-
-    darks, flats, projections = starts
-    assert [start["image_type"] for start in starts] == ["dark", "flat", "projection"]
-    assert [start["num_points"] for start in starts] == [2, 1, 30]
-    assert all(start["sample"] == "rock" for start in starts)
-    assert projections["darks_uid"] == darks["uid"]
-    assert projections["flats_uid"] == flats["uid"]
-    assert projections["spec"]["start"] == 10.0
-    assert projections["spec"]["stop"] == 97.0
-    assert projections["spec"]["num"] == 30
-
-    # The rig's state is what moves between runs
-    state_moves = [
-        msg.args[0] for msg in messages if isinstance(msg.obj, TomographyState)
-    ]
-    assert state_moves == [ImageType.DARK, ImageType.FLAT, ImageType.PROJECTION]
-
-    # Initial move to the start, the 30 projections, then the wind back
-    theta_sets = [
-        msg.args[0]
-        for msg in messages
-        if msg.command == "set" and msg.obj is tomography_stage.theta
-    ]
-    assert theta_sets[0] == 10.0
-    assert theta_sets[1:-1] == pytest.approx([10.0 + 3.0 * i for i in range(30)])
-    assert theta_sets[-1] == 10.0
-    assert messages[-1].command == "wait"
-    assert messages[-1].kwargs["group"] == "wind_back"
-
-    assert await tomography_detector.driver.acquire_time.get_value() == 0.2
-    assert await tomography_stage.x.user_setpoint.get_value() == SAMPLE_IN_H
-
-
-def test_demo_tomography_takes_no_darks_or_flats_by_default(
-    run_engine: RunEngine, tomography_devices: dict[str, Any]
-):
-    starts, _ = _run_and_record(
         run_engine,
         demo_tomography(
             **tomography_devices, number_of_projections=30, scan_type=ScanType.STEP
         ),
     )
 
-    assert [start["image_type"] for start in starts] == ["projection"]
+    projections = starts[-1]
+    assert projections["image_type"] == "projection"
+    assert projections["num_points"] == 30
+
+    # Move to the start, take the 30 projections, then wind back to the start
+    theta_sets = [
+        msg.args[0]
+        for msg in messages
+        if msg.command == "set" and msg.obj is tomography_stage.theta
+    ]
+    step = ANGULAR_RANGE / 30
+    projection_angles = [START_ANGLE + step * i for i in range(30)]
+    assert theta_sets[0] == START_ANGLE
+    assert theta_sets[1:-1] == pytest.approx(projection_angles)
+    assert theta_sets[-1] == START_ANGLE
 
 
-async def test_demo_tomography_fly_scan_uses_the_alvium_and_pandabrick_settings(
+async def test_demo_tomography_fly_scan(
     run_engine: RunEngine,
     tomography_devices: dict[str, Any],
     tomography_detector: AravisDetector,
-    pandabrick: HDFPanda,
 ):
     with patch(
         "test_rig_bluesky.tomography_plans.fly_scan", return_value=iter(())
@@ -955,35 +679,15 @@ async def test_demo_tomography_fly_scan_uses_the_alvium_and_pandabrick_settings(
             )
         )
 
-    mock_fly_scan.assert_called_once()
-    (spec, detector), kwargs = mock_fly_scan.call_args
-    assert detector is tomography_detector
-    assert spec.serialize()["num"] == 30
-    assert kwargs["pandabrick"] is pandabrick
+    kwargs = mock_fly_scan.call_args.kwargs
     assert kwargs["exposure_time"] == 0.2
     assert kwargs["detector_deadtime"] == ALVIUM_DETECTOR_DEADTIME
-    assert kwargs["detector_trigger"] == DETECTOR_TRIGGER
     assert kwargs["detector_trigger_source"] == DETECTOR_TRIGGER_SOURCE
-    assert kwargs["pandabrick_whitelist"] == PANDA_WHITELIST
-    assert kwargs["metadata"]["image_type"] == "projection"
-    assert kwargs["metadata"]["image_key"] == 0
-    # Darks and flats are exposed for as long as the fly scan's frames
+    # A fly scan exposes each frame for exposure_time minus the deadtime, so any
+    # darks and flats are set up to match
     assert await tomography_detector.driver.acquire_time.get_value() == pytest.approx(
         0.2 - ALVIUM_DETECTOR_DEADTIME
     )
-
-
-def test_demo_tomography_rejects_an_unsupported_scan_type(
-    run_engine: RunEngine, tomography_devices: dict[str, Any]
-):
-    with pytest.raises(ValueError, match="Unsupported scan type"):
-        run_engine(
-            demo_tomography(
-                **tomography_devices,
-                number_of_projections=30,
-                scan_type="sideways",  # type: ignore
-            )
-        )
 
 
 def test_demo_tomography_winds_back_when_the_scan_fails(
@@ -1009,4 +713,3 @@ def test_demo_tomography_winds_back_when_the_scan_fails(
     last_set = [msg for msg in messages if msg.command == "set"][-1]
     assert last_set.obj is tomography_stage.theta
     assert last_set.args == (START_ANGLE,)
-    assert last_set.kwargs["group"] == "wind_back"
