@@ -187,10 +187,10 @@ async def test_spectroscopy(
 
     run_engine(
         spectroscopy(
-            detector=spectroscopy_detector,
-            stage=spectroscopy_stage,
+            spectroscopy_detector=spectroscopy_detector,
+            spectroscopy_stage=spectroscopy_stage,
             pandabrick=pandabrick,
-            diodes=spectroscopy_diodes,
+            spectroscopy_diodes=spectroscopy_diodes,
             spec=Line(spectroscopy_stage.y, 4.2, 6, 3)
             * Line(spectroscopy_stage.x, 0, 5, 10),
             exposure_time=0.2,
@@ -223,10 +223,10 @@ async def test_spectroscopy_defaults(
 
     run_engine(
         spectroscopy(
-            detector=spectroscopy_detector,
-            stage=spectroscopy_stage,
+            spectroscopy_detector=spectroscopy_detector,
+            spectroscopy_stage=spectroscopy_stage,
             pandabrick=pandabrick,
-            diodes=spectroscopy_diodes,
+            spectroscopy_diodes=spectroscopy_diodes,
             scan_type=ScanType.STEP,
         )
     )
@@ -256,10 +256,10 @@ def test_spectroscopy_datasets(
 
     run_engine(
         spectroscopy(
-            detector=spectroscopy_detector,
-            stage=spectroscopy_stage,
+            spectroscopy_detector=spectroscopy_detector,
+            spectroscopy_stage=spectroscopy_stage,
             pandabrick=pandabrick,
-            diodes=spectroscopy_diodes,
+            spectroscopy_diodes=spectroscopy_diodes,
             scan_type=ScanType.STEP,
         )
     )
@@ -285,10 +285,10 @@ async def test_spectroscopy_sets_exposure_time_and_acquire_period(
 ):
     run_engine(
         spectroscopy(
-            detector=spectroscopy_detector,
-            stage=spectroscopy_stage,
+            spectroscopy_detector=spectroscopy_detector,
+            spectroscopy_stage=spectroscopy_stage,
             pandabrick=pandabrick,
-            diodes=spectroscopy_diodes,
+            spectroscopy_diodes=spectroscopy_diodes,
             exposure_time=1.0,
             fly=False,
         )
@@ -307,8 +307,8 @@ def test_demo_spectroscopy():
     ) as mock_spec:
         # Call the generator function and exhaust it
         generator = demo_spectroscopy(
-            detector=fake_detector,
-            stage=fake_stage,
+            spectroscopy_detector=fake_detector,
+            spectroscopy_stage=fake_stage,
             total_number_of_scan_points=25,
         )
 
@@ -318,8 +318,8 @@ def test_demo_spectroscopy():
 
     mock_spec.assert_called_once()
     called_kwargs = mock_spec.call_args.kwargs
-    assert called_kwargs["detector"] is fake_detector
-    assert called_kwargs["stage"] is fake_stage
+    assert called_kwargs["spectroscopy_detector"] is fake_detector
+    assert called_kwargs["spectroscopy_stage"] is fake_stage
     assert called_kwargs["spec"] == Line(fake_stage.y, 0.0, 5.0, 5) * ~Line(
         fake_stage.x, 0.0, 5.0, 5
     )
@@ -350,10 +350,10 @@ async def test_spectroscopy_sets_amplifier_range(
 
     run_engine(
         spectroscopy(
-            detector=spectroscopy_detector,
-            stage=spectroscopy_stage,
+            spectroscopy_detector=spectroscopy_detector,
+            spectroscopy_stage=spectroscopy_stage,
             pandabrick=pandabrick,
-            diodes=spectroscopy_diodes,
+            spectroscopy_diodes=spectroscopy_diodes,
             amplifier_range=EnzLocumRange.RANGE_10NA,
             scan_type=ScanType.STEP,
         )
@@ -377,9 +377,9 @@ def test_spectroscopy_rejects_auto_amplifier_range(
     with pytest.raises(ValueError, match="Auto"):
         run_engine(
             spectroscopy(
-                detector=spectroscopy_detector,
-                stage=spectroscopy_stage,
-                diodes=spectroscopy_diodes,
+                spectroscopy_detector=spectroscopy_detector,
+                spectroscopy_stage=spectroscopy_stage,
+                spectroscopy_diodes=spectroscopy_diodes,
                 scan_type=ScanType.STEP,
             )
         )
@@ -436,11 +436,11 @@ def test_spectroscopy_fly_scan_uses_pandabox_and_diodes(
     ):
         run_engine(
             spectroscopy(
-                detector=spectroscopy_detector,
-                stage=spectroscopy_stage,
+                spectroscopy_detector=spectroscopy_detector,
+                spectroscopy_stage=spectroscopy_stage,
                 pandabrick=pandabrick,
                 pandabox=pandabox,
-                diodes=spectroscopy_diodes,
+                spectroscopy_diodes=spectroscopy_diodes,
                 scan_type=ScanType.FLY,
             )
         )

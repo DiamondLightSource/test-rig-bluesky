@@ -125,8 +125,8 @@ def test_spectroscopy_re():
 
     run_engine(
         spectroscopy(
-            detector=spectroscopy_detector,
-            stage=spectroscopy_stage,
+            spectroscopy_detector=spectroscopy_detector,
+            spectroscopy_stage=spectroscopy_stage,
             spec=scan_spec,
             scan_type=ScanType.FLY,
         )
@@ -178,8 +178,8 @@ def test_spectroscopy_re_run_engine():
 
     run_engine(
         spectroscopy(
-            detector=spectroscopy_detector,
-            stage=spectroscopy_stage,
+            spectroscopy_detector=spectroscopy_detector,
+            spectroscopy_stage=spectroscopy_stage,
             spec=scan_spec,
             scan_type=ScanType.STEP,
         )
