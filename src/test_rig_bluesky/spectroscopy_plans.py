@@ -24,6 +24,7 @@ from ophyd_async.fastcs.panda import HDFPanda
 from scanspec.specs import Line, Spec
 
 from .plans import (
+    ScanType,
     fly_scan,
     load_panda_settings,
     load_settings,
