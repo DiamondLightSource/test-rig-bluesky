@@ -1,12 +1,4 @@
-"""Bluesky plans for tomography experiments.
-
-The file is split into three sections, by where each part will end up:
-
-1. Moving to dodal: ImageType and the TomographyState device.
-2. Moving to generic library files: the rig-agnostic tomography plan.
-3. Staying in tomography_plans.py: this rig's constants and the ViSR demo plan,
-   the only tomography plan blueapi exposes.
-"""
+"""Bluesky plans for tomography experiments."""
 
 import asyncio
 import logging
