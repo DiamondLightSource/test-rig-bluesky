@@ -225,8 +225,8 @@ def _move_to(state: Movable[ImageType], image_type: ImageType) -> MsgGenerator[N
 # ViSR tomography_plans.py
 # ======================================================================================
 
-detector = inject("tomography_detector")
-stage = inject("tomography_stage")
+tomography_detector = inject("tomography_detector")
+tomography_stage = inject("tomography_stage")
 tomography_flip_mirror = inject("tomography_flip_mirror")
 spectroscopy_flip_mirror = inject("spectroscopy_flip_mirror")
 
@@ -321,8 +321,8 @@ def _wind_back(stage: XThetaStage, start_angle: float) -> MsgGenerator[None]:
 
 
 def demo_tomography(
-    detector: AravisDetector = detector,
-    stage: XThetaStage = stage,
+    detector: AravisDetector = tomography_detector,
+    stage: XThetaStage = tomography_stage,
     tomography_flip_mirror: FlipMirror = tomography_flip_mirror,
     spectroscopy_flip_mirror: FlipMirror = spectroscopy_flip_mirror,
     pmac: PmacIO = pmac,
