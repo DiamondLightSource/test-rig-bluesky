@@ -231,8 +231,8 @@ tomography_flip_mirror = inject("tomography_flip_mirror")
 spectroscopy_flip_mirror = inject("spectroscopy_flip_mirror")
 
 # Tomography stage x positions, in mm
-SAMPLE_OUT_H = 40.0  # TODO: placeholder, sample out of the field of view
-SAMPLE_IN_H = 0.0  # TODO: placeholder, sample back in the field of view
+SAMPLE_OUT_H = 35.0
+SAMPLE_IN_H = -9.0
 
 # The Alvium's trigger input is the Line0 GPIO
 DETECTOR_TRIGGER_SOURCE = "Line0"
