@@ -13,8 +13,10 @@ from bluesky import RunEngine
 from bluesky.plans import count
 from bluesky.protocols import Movable
 from bluesky.utils import Msg, MsgGenerator
+from dodal.common.enums import ImageType
 from dodal.devices.beamlines.b01_1.diodes import RGBDiodes
 from dodal.devices.beamlines.b01_1.flip_mirror import FlipMirror
+from dodal.devices.beamlines.b01_1.tomography_state import TomographyState
 from dodal.devices.current_amplifiers import EnzLocumRange
 from dodal.devices.motors import XThetaStage, XYZStage
 from ophyd_async.core import (
@@ -53,8 +55,9 @@ from test_rig_bluesky.tomography_plans import (
     IMAGE_DATA_KEY,
     PANDA_THETA_DATASET,
     ROTATION_ANGLE_KEY,
+    SAMPLE_IN_H,
+    SAMPLE_OUT_H,
     START_ANGLE,
-    ImageType,
     _tomography,
     demo_tomography,
 )
@@ -630,18 +633,34 @@ def test_tomography_takes_darks_then_flats_then_projections(
 
 
 @pytest.fixture
-def tomography_devices(
-    tomography_detector: AravisDetector,
+async def tomography_state(
     tomography_stage: XThetaStage,
     tomography_flip_mirror: FlipMirror,
     spectroscopy_flip_mirror: FlipMirror,
+) -> TomographyState:
+    # As the b01_1 factory builds it, but around the same mock stage and mirrors
+    # the tests check. Its sample positions start unset, as on the rig.
+    state = TomographyState(
+        tomography_stage,
+        tomography_flip_mirror,
+        spectroscopy_flip_mirror,
+        name="tomography_state",
+    )
+    await state.connect(mock=True)
+    return state
+
+
+@pytest.fixture
+def tomography_devices(
+    tomography_detector: AravisDetector,
+    tomography_stage: XThetaStage,
+    tomography_state: TomographyState,
     pandabrick: HDFPanda,
 ) -> dict[str, Any]:
     return {
         "detector": tomography_detector,
         "stage": tomography_stage,
-        "tomography_flip_mirror": tomography_flip_mirror,
-        "spectroscopy_flip_mirror": spectroscopy_flip_mirror,
+        "state": tomography_state,
         "pandabrick": pandabrick,
     }
 
@@ -686,6 +705,34 @@ def test_demo_tomography_step_scan(
     assert theta_sets[0] == START_ANGLE
     assert theta_sets[1:-1] == pytest.approx(projection_angles)
     assert theta_sets[-1] == START_ANGLE
+
+
+def test_demo_tomography_sets_sample_positions_before_moving_the_state(
+    run_engine: RunEngine,
+    tomography_devices: dict[str, Any],
+    tomography_state: TomographyState,
+    tomography_stage: XThetaStage,
+):
+    _, messages = _run_and_record(
+        run_engine,
+        demo_tomography(
+            **tomography_devices, number_of_projections=30, scan_type=ScanType.STEP
+        ),
+    )
+
+    sets = [(msg.obj, msg.args) for msg in messages if msg.command == "set"]
+    first_state_move = next(
+        i for i, (obj, _) in enumerate(sets) if obj is tomography_state
+    )
+    assert (tomography_state.sample_in_h, (SAMPLE_IN_H,)) in sets[:first_state_move]
+    assert (tomography_state.sample_out_h, (SAMPLE_OUT_H,)) in sets[:first_state_move]
+
+    # The state then moves the sample out for darks and flats, in for projections
+    sample_x_moves = [
+        call.args[0]
+        for call in get_mock_put(tomography_stage.x.user_setpoint).mock_calls
+    ]
+    assert sample_x_moves == [SAMPLE_OUT_H, SAMPLE_OUT_H, SAMPLE_IN_H]
 
 
 async def test_demo_tomography_fly_scan(

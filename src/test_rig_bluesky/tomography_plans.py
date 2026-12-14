@@ -1,6 +1,5 @@
 """Bluesky plans for tomography experiments."""
 
-import asyncio
 import logging
 from collections.abc import Callable, Sequence
 from typing import Annotated, Any
@@ -12,10 +11,11 @@ from bluesky.plans import count
 from bluesky.protocols import Movable, Readable
 from bluesky.utils import MsgGenerator
 from dodal.common import inject
-from dodal.devices.beamlines.b01_1.flip_mirror import FlipMirror
+from dodal.common.enums import ImageType
+from dodal.devices.beamlines.b01_1.tomography_state import TomographyState
 from dodal.devices.motors import XThetaStage
 from dodal.plans import spec_scan
-from ophyd_async.core import AsyncStatus, DetectorTrigger, Device, Reference, StrictEnum
+from ophyd_async.core import DetectorTrigger
 from ophyd_async.epics.adaravis import AravisDetector
 from ophyd_async.epics.pmac import PmacIO
 from ophyd_async.fastcs.panda import HDFPanda
@@ -25,74 +25,6 @@ from scanspec.specs import Line, Spec
 from .plans import ScanType, fly_scan, load_settings, pandabrick, pmac, serialize_spec
 
 LOGGER = logging.getLogger(__name__)
-
-
-# ======================================================================================
-# MOVING TO DODAL
-# ======================================================================================
-
-
-class ImageType(StrictEnum):
-    """Type of images, so the reconstruction workflow can tell them apart."""
-
-    DARK = "dark"
-    FLAT = "flat"
-    PROJECTION = "projection"
-
-
-class TomographyState(Device, Movable[ImageType]):
-    """Moves the rig into the configuration for taking each type of image.
-
-    Darks: sample out, tomography flip mirror out.
-    Flats: sample out, tomography flip mirror in.
-    Projections: sample in, tomography flip mirror in.
-    The spectroscopy flip mirror is always out.
-
-    The sample's "in" and "out" positions are given by the caller, as stage x
-    positions in mm.
-    """
-
-    def __init__(
-        self,
-        stage: XThetaStage,
-        tomography_flip_mirror: FlipMirror,
-        spectroscopy_flip_mirror: FlipMirror,
-        sample_in_h: float,
-        sample_out_h: float,
-        name: str = "",
-    ):
-        self._sample_in_h = sample_in_h
-        self._sample_out_h = sample_out_h
-
-        self._stage = Reference(stage)
-        self._tomography_flip_mirror = Reference(tomography_flip_mirror)
-        self._spectroscopy_flip_mirror = Reference(spectroscopy_flip_mirror)
-        super().__init__(name=name)
-
-    @AsyncStatus.wrap
-    async def set(self, image_type: ImageType) -> None:
-
-        match image_type:
-            case ImageType.DARK:
-                sample_h = self._sample_out_h
-                light_on = False
-
-            case ImageType.FLAT:
-                sample_h = self._sample_out_h
-                light_on = True
-
-            case ImageType.PROJECTION:
-                sample_h = self._sample_in_h
-                light_on = True
-
-            case _:
-                raise ValueError(f"Unknown image type: {image_type!r}")
-
-        await asyncio.gather(
-            self._stage().x.set(sample_h),
-            self._tomography_flip_mirror().set(light_on),
-            self._spectroscopy_flip_mirror().set(False),
-        )
 
 
 # ======================================================================================
@@ -237,10 +169,9 @@ def _move_to(state: Movable[ImageType], image_type: ImageType) -> MsgGenerator[N
 
 tomography_detector = inject("tomography_detector")
 tomography_stage = inject("tomography_stage")
-tomography_flip_mirror = inject("tomography_flip_mirror")
-spectroscopy_flip_mirror = inject("spectroscopy_flip_mirror")
+tomography_state = inject("tomography_state")
 
-# Tomography stage x positions, in mm
+# Tomography stage x positions, in mm, set on the tomography state before use
 SAMPLE_OUT_H = 35.0
 SAMPLE_IN_H = -9.0
 
@@ -337,8 +268,7 @@ def _wind_back(stage: XThetaStage, start_angle: float) -> MsgGenerator[None]:
 def demo_tomography(
     detector: AravisDetector = tomography_detector,
     stage: XThetaStage = tomography_stage,
-    tomography_flip_mirror: FlipMirror = tomography_flip_mirror,
-    spectroscopy_flip_mirror: FlipMirror = spectroscopy_flip_mirror,
+    state: TomographyState = tomography_state,
     pmac: PmacIO = pmac,
     pandabrick: HDFPanda = pandabrick,
     number_of_projections: NumProjections = 360,
@@ -354,6 +284,8 @@ def demo_tomography(
     is wound back to its start angle, whether the scan succeeded or failed.
 
     Args:
+        state: Moves the sample and flip mirrors into place for each image type.
+            Its sample in/out positions are set to SAMPLE_IN_H and SAMPLE_OUT_H.
         number_of_projections: Number of projections over the full turn, from 30
             to 1440.
         exposure_time: Time per projection, in seconds. In a fly scan this is the
@@ -364,14 +296,11 @@ def demo_tomography(
         scan_type: FLY rotates continuously, triggering the detector as it goes.
             STEP stops at each angle to take each projection.
     """
-    # ---- build the rig's state -----------------------------------------------
-    state = TomographyState(
-        stage,
-        tomography_flip_mirror,
-        spectroscopy_flip_mirror,
-        sample_in_h=SAMPLE_IN_H,
-        sample_out_h=SAMPLE_OUT_H,
-        name="tomography_state",
+    # ---- set the rig's sample positions --------------------------------------
+    yield from bps.mv(
+        *(state.sample_in_h, SAMPLE_IN_H),
+        *(state.sample_out_h, SAMPLE_OUT_H),
+        group="sample_positions",
     )
 
     # ---- set up detector and stage -------------------------------------------
