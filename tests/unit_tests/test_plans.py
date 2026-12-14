@@ -50,6 +50,9 @@ from test_rig_bluesky.tomography_plans import (
     ALVIUM_DETECTOR_DEADTIME,
     ANGULAR_RANGE,
     DETECTOR_TRIGGER_SOURCE,
+    IMAGE_DATA_KEY,
+    PANDA_THETA_DATASET,
+    ROTATION_ANGLE_KEY,
     START_ANGLE,
     ImageType,
     _tomography,
@@ -482,6 +485,15 @@ def test_pandabox_baseline_captures_diodes_under_their_names(
     assert datasets["fmc_in.val7_dataset"] == spectroscopy_diodes.blue.name
 
 
+def test_pandabrick_baseline_captures_theta_under_the_rotation_angle_key():
+    baseline = (
+        Path(test_rig_bluesky.__file__).parent / "baselines/pandabrick_baseline.yaml"
+    )
+    datasets = yaml.safe_load(baseline.read_text())
+
+    assert datasets["incenc.8.val_dataset"] == PANDA_THETA_DATASET
+
+
 # ---- tomography -----------------------------------------------------------------
 
 
@@ -594,6 +606,7 @@ def test_tomography_takes_darks_then_flats_then_projections(
     # One group key, shared by every run, and the projections point at their
     # darks and flats
     assert len({start["tomography_group"] for start in starts}) == 1
+    assert all(start[IMAGE_DATA_KEY] == soft_signal.name for start in starts)
     assert projections["darks_uid"] == darks["uid"]
     assert projections["flats_uid"] == flats["uid"]
 
@@ -638,6 +651,8 @@ def test_demo_tomography_step_scan(
     tomography_devices: dict[str, Any],
     tomography_stage: XThetaStage,
 ):
+    descriptors: list[dict[str, Any]] = []
+    run_engine.subscribe(lambda name, doc: descriptors.append(doc), "descriptor")
     starts, messages = _run_and_record(
         run_engine,
         demo_tomography(
@@ -648,6 +663,15 @@ def test_demo_tomography_step_scan(
     projections = starts[-1]
     assert projections["image_type"] == "projection"
     assert projections["num_points"] == 30
+
+    # The metadata names the data keys the images and angles are recorded under
+    (projections_descriptor,) = (
+        doc for doc in descriptors if doc["run_start"] == projections["uid"]
+    )
+    data_keys = projections_descriptor["data_keys"]
+    assert projections[IMAGE_DATA_KEY] in data_keys
+    assert projections[ROTATION_ANGLE_KEY] in data_keys
+    assert projections[ROTATION_ANGLE_KEY] == tomography_stage.theta.name
 
     # Move to the start, take the 30 projections, then wind back to the start
     theta_sets = [
@@ -680,6 +704,8 @@ async def test_demo_tomography_fly_scan(
         )
 
     kwargs = mock_fly_scan.call_args.kwargs
+    assert kwargs["metadata"][IMAGE_DATA_KEY] == tomography_detector.name
+    assert kwargs["metadata"][ROTATION_ANGLE_KEY] == PANDA_THETA_DATASET
     assert kwargs["exposure_time"] == 0.2
     assert kwargs["detector_deadtime"] == ALVIUM_DETECTOR_DEADTIME
     assert kwargs["detector_trigger_source"] == DETECTOR_TRIGGER_SOURCE

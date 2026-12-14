@@ -115,6 +115,12 @@ GROUP_KEY = "tomography_group"
 # it
 DARKS_UID_KEY = "darks_uid"
 FLATS_UID_KEY = "flats_uid"
+# Name the data keys holding the images and, on the projections run, the
+# rotation angles, so consumers such as Tiled need not guess them: they differ
+# between scan types (a fly scan records the angle from the PandA's encoder, a
+# step scan from the stage's motor)
+IMAGE_DATA_KEY = "image_data_key"
+ROTATION_ANGLE_KEY = "rotation_angle_key"
 
 # Acquires the projections as one run, given the metadata to put on it
 AcquireProjections = Callable[[dict[str, Any]], MsgGenerator[None]]
@@ -144,14 +150,18 @@ def _tomography(
             state move.
         order: The order to take the image types in. It also filters them: an
             image type left out of order is not taken.
-        metadata: Added to every run. IMAGE_TYPE_KEY, IMAGE_KEY and GROUP_KEY are
-            set by this plan and replace any value given for them here, as do
-            DARKS_UID_KEY and FLATS_UID_KEY on the projections run when those
-            images are taken.
+        metadata: Added to every run. IMAGE_TYPE_KEY, IMAGE_KEY, GROUP_KEY and
+            IMAGE_DATA_KEY (the detector's name) are set by this plan and replace
+            any value given for them here, as do DARKS_UID_KEY and FLATS_UID_KEY
+            on the projections run when those images are taken.
     """
     _validate(acquire_projections, num_darks, num_flats, order)
 
-    shared_metadata = {**(metadata or {}), GROUP_KEY: str(uuid4())}
+    shared_metadata = {
+        **(metadata or {}),
+        GROUP_KEY: str(uuid4()),
+        IMAGE_DATA_KEY: detector.name,
+    }
     calibration = {
         ImageType.DARK: (num_darks, DARKS_UID_KEY),
         ImageType.FLAT: (num_flats, FLATS_UID_KEY),
@@ -233,6 +243,10 @@ spectroscopy_flip_mirror = inject("spectroscopy_flip_mirror")
 # Tomography stage x positions, in mm
 SAMPLE_OUT_H = 35.0
 SAMPLE_IN_H = -9.0
+
+# The pandabrick dataset the rotation encoder is captured into in a fly scan,
+# as named in pandabrick_baseline.yaml (incenc.8.val_dataset)
+PANDA_THETA_DATASET = "THETA"
 
 # The Alvium's trigger input is the Line0 GPIO
 DETECTOR_TRIGGER_SOURCE = "Line0"
@@ -380,7 +394,13 @@ def demo_tomography(
     # ---- define how projections are acquired ---------------------------------
     def acquire_projections(run_metadata: dict[str, Any]) -> MsgGenerator[None]:
         """Acquire projections over spec, by fly or step scan."""
-        run_metadata = {**run_metadata, "spec": serialize_spec(spec)}
+        run_metadata = {
+            **run_metadata,
+            "spec": serialize_spec(spec),
+            ROTATION_ANGLE_KEY: (
+                PANDA_THETA_DATASET if scan_type == ScanType.FLY else stage.theta.name
+            ),
+        }
 
         if scan_type == ScanType.FLY:
             LOGGER.info("Performing a tomography fly scan.")
