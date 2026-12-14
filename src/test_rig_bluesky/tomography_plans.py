@@ -253,8 +253,8 @@ DETECTOR_TRIGGER_SOURCE = "Line0"
 
 START_ANGLE = 0.0  # degrees
 ANGULAR_RANGE = 360.0  # degrees
-NUM_DARKS: int | None = None  # None takes no darks
-NUM_FLATS: int | None = None  # None takes no flats
+NUM_DARKS: int = 3
+NUM_FLATS: int = 3
 
 MIN_PROJECTIONS = 30
 MAX_PROJECTIONS = 1440

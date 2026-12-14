@@ -660,9 +660,11 @@ def test_demo_tomography_step_scan(
         ),
     )
 
-    projections = starts[-1]
+    darks, flats, projections = starts
     assert projections["image_type"] == "projection"
     assert projections["num_points"] == 30
+    assert projections["darks_uid"] == darks["uid"]
+    assert projections["flats_uid"] == flats["uid"]
 
     # The metadata names the data keys the images and angles are recorded under
     (projections_descriptor,) = (
