@@ -184,3 +184,30 @@ def test_spectroscopy_re_run_engine():
             scan_type=ScanType.STEP,
         )
     )
+
+
+@pytest.mark.parametrize(
+    "scan_type, timeout",
+    [(ScanType.STEP, 300), (ScanType.FLY, 120)],
+)
+def test_demo_tomography(
+    bluesky_plan_runner: BlueskyPlanRunner,
+    latest_commissioning_instrument_session: str,
+    scan_type: ScanType,
+    timeout: float,
+):
+    number_of_projections = 30
+    events = bluesky_plan_runner.run(
+        TaskRequest(
+            name="demo_tomography",
+            params={
+                "scan_type": scan_type.value,
+                "number_of_projections": number_of_projections,
+            },
+            instrument_session=latest_commissioning_instrument_session,
+        ),
+        timeout=timeout,
+    )
+
+    # The projections run is always the last, after any darks and flats
+    assert events["FINISHED"][-1]["scanDimensions"] == [number_of_projections]
