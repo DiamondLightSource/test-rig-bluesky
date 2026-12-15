@@ -59,8 +59,9 @@ from test_rig_bluesky.tomography_plans import (
     IMAGE_DATA_KEY,
     PANDA_THETA_DATASET,
     ROTATION_ANGLE_KEY,
-    SAMPLE_IN_H,
-    SAMPLE_OUT_H,
+    SAMPLE_IN_BEAM_H,
+    SAMPLE_OUT_OF_BATH_H,
+    SAMPLE_OUT_OF_BEAM_H,
     START_ANGLE,
     THETA_VELOCITY_MARGIN,
     _fly_frame_period,
@@ -68,6 +69,8 @@ from test_rig_bluesky.tomography_plans import (
     darks,
     demo_tomography,
     flats,
+    move_in_bath,
+    move_out_bath,
     projections,
 )
 
@@ -758,15 +761,20 @@ def test_demo_tomography_sets_sample_positions_before_moving_the_state(
     first_state_move = next(
         i for i, (obj, _) in enumerate(sets) if obj is tomography_state
     )
-    assert (tomography_state.sample_in_h, (SAMPLE_IN_H,)) in sets[:first_state_move]
-    assert (tomography_state.sample_out_h, (SAMPLE_OUT_H,)) in sets[:first_state_move]
+    before = sets[:first_state_move]
+    assert (tomography_state.sample_in_h, (SAMPLE_IN_BEAM_H,)) in before
+    assert (tomography_state.sample_out_h, (SAMPLE_OUT_OF_BEAM_H,)) in before
 
     # The state then moves the sample out for darks and flats, in for projections
     sample_x_moves = [
         call.args[0]
         for call in get_mock_put(tomography_stage.x.user_setpoint).mock_calls
     ]
-    assert sample_x_moves == [SAMPLE_OUT_H, SAMPLE_OUT_H, SAMPLE_IN_H]
+    assert sample_x_moves == [
+        SAMPLE_OUT_OF_BEAM_H,
+        SAMPLE_OUT_OF_BEAM_H,
+        SAMPLE_IN_BEAM_H,
+    ]
 
 
 @pytest.mark.parametrize(
@@ -853,6 +861,26 @@ def test_demo_tomography_fly_scan_fails_before_acquiring_if_max_velocity_unset(
             )
         )
     assert starts == []
+
+
+@pytest.mark.parametrize(
+    "plan, position",
+    [(move_in_bath, SAMPLE_OUT_OF_BEAM_H), (move_out_bath, SAMPLE_OUT_OF_BATH_H)],
+)
+def test_bath_plans_move_only_the_sample_x(
+    run_engine: RunEngine,
+    tomography_stage: XThetaStage,
+    plan: Callable[[XThetaStage], MsgGenerator[None]],
+    position: float,
+):
+    _, messages = _run_and_record(run_engine, plan(tomography_stage))
+
+    sets = [(msg.obj, msg.args) for msg in messages if msg.command == "set"]
+    assert sets == [(tomography_stage.x, (position,))]
+    assert [
+        call.args[0]
+        for call in get_mock_put(tomography_stage.x.user_setpoint).mock_calls
+    ] == [position]
 
 
 def test_demo_tomography_winds_back_when_the_scan_fails(

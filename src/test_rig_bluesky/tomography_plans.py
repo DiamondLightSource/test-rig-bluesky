@@ -150,9 +150,10 @@ tomography_detector = inject("tomography_detector")
 tomography_stage = inject("tomography_stage")
 tomography_state = inject("tomography_state")
 
-# Tomography stage x positions, in mm, set on the tomography state before use
-SAMPLE_OUT_H = 35.0
-SAMPLE_IN_H = -9.0
+# Tomography stage x positions, in mm
+SAMPLE_IN_BEAM_H = -9.0
+SAMPLE_OUT_OF_BEAM_H = 35.0
+SAMPLE_OUT_OF_BATH_H = 85.0
 
 # The pandabrick dataset the rotation encoder is captured into in a fly scan,
 # as named in pandabrick_baseline.yaml (incenc.8.val_dataset)
@@ -299,7 +300,8 @@ def demo_tomography(
 
     Args:
         state: Moves the sample and flip mirrors into place for each image type.
-            Its sample in/out positions are set to SAMPLE_IN_H and SAMPLE_OUT_H.
+            Its sample in/out positions are set to SAMPLE_IN_BEAM_H and
+            SAMPLE_OUT_OF_BEAM_H.
         number_of_projections: Number of projections over the full turn, from 30
             to 1440.
         exposure_time: Detector exposure per image, in seconds, from 0.001 to 1.
@@ -313,8 +315,8 @@ def demo_tomography(
     """
     # ---- set the rig's sample positions --------------------------------------
     yield from bps.mv(
-        *(state.sample_in_h, SAMPLE_IN_H),
-        *(state.sample_out_h, SAMPLE_OUT_H),
+        *(state.sample_in_h, SAMPLE_IN_BEAM_H),
+        *(state.sample_out_h, SAMPLE_OUT_OF_BEAM_H),
         group="sample_positions",
     )
 
@@ -396,3 +398,13 @@ def demo_tomography(
         ),
         _wind_back(stage, START_ANGLE),
     )
+
+
+def move_in_bath(stage: XThetaStage = tomography_stage) -> MsgGenerator[None]:
+    """Lower the sample into the liquid bath, out of the beam."""
+    yield from bps.mv(stage.x, SAMPLE_OUT_OF_BEAM_H, group="move_in_bath")
+
+
+def move_out_bath(stage: XThetaStage = tomography_stage) -> MsgGenerator[None]:
+    """Lift the sample out of the liquid bath."""
+    yield from bps.mv(stage.x, SAMPLE_OUT_OF_BATH_H, group="move_out_bath")
