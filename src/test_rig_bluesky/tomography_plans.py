@@ -41,114 +41,93 @@ NXTOMO_IMAGE_KEYS: dict[ImageType, int] = {
     ImageType.FLAT: 1,
     ImageType.DARK: 2,
 }
-# Shared by the darks, flats and projections runs of one tomography scan
+# Shared by all the runs of one tomography scan
 GROUP_KEY = "tomography_group"
-# Recorded on the projections run, pointing at the calibration runs taken before
-# it
-DARKS_UID_KEY = "darks_uid"
-FLATS_UID_KEY = "flats_uid"
-# Name the data keys holding the images and, on the projections run, the
-# rotation angles, so consumers such as Tiled need not guess them: they differ
-# between scan types (a fly scan records the angle from the PandA's encoder, a
-# step scan from the stage's motor)
+# The run's position in its group, from 0, and the number of runs in the group,
+# so consumers such as Tiled can order the runs and tell when a scan is complete
+GROUP_INDEX_KEY = "tomography_group_index"
+GROUP_SIZE_KEY = "tomography_group_size"
+# Name the data keys holding the images and, on projections runs, the rotation
+# angles, so consumers such as Tiled need not guess them: they differ between
+# scan types (a fly scan records the angle from the PandA's encoder, a step scan
+# from the stage's motor)
 IMAGE_DATA_KEY = "image_data_key"
 ROTATION_ANGLE_KEY = "rotation_angle_key"
 
-# Acquires the projections as one run, given the metadata to put on it
-AcquireProjections = Callable[[dict[str, Any]], MsgGenerator[None]]
+# Acquires one run, given the metadata to put on it
+Acquire = Callable[[dict[str, Any]], MsgGenerator[Any]]
+# An image type, and how to acquire a run of it
+Acquisition = tuple[ImageType, Acquire]
+
+
+def darks(detectors: Sequence[Readable], num: int) -> Acquisition:
+    """A run of num darks, taken with count."""
+    return ImageType.DARK, _counted(detectors, num)
+
+
+def flats(detectors: Sequence[Readable], num: int) -> Acquisition:
+    """A run of num flats, taken with count."""
+    return ImageType.FLAT, _counted(detectors, num)
+
+
+def projections(acquire: Acquire) -> Acquisition:
+    """A run of projections, acquired by the given callable."""
+    return ImageType.PROJECTION, acquire
 
 
 def _tomography(
-    detector: Readable,
     state: Movable[ImageType],
-    acquire_projections: AcquireProjections | None = None,
+    acquisitions: Sequence[Acquisition],
     *,
-    num_darks: int | None = None,
-    num_flats: int | None = None,
-    order: Sequence[ImageType] = (ImageType.DARK, ImageType.FLAT, ImageType.PROJECTION),
+    image_data_key: str,
     metadata: dict[str, Any] | None = None,
 ) -> MsgGenerator[None]:
-    """Take each image type in order, as separate runs sharing a group key.
+    """Take each acquisition in order, as separate runs sharing a group key.
 
     Args:
-        detector: Read for the darks and flats.
-        state: Moved to each image type before its images are taken.
-        acquire_projections: Called once the state is at PROJECTION, with the
-            metadata for the projections run. None skips projections entirely,
-            including the state move.
-        num_darks: Number of darks. None skips darks entirely, including the
-            state move.
-        num_flats: Number of flats. None skips flats entirely, including the
-            state move.
-        order: The order to take the image types in. It also filters them: an
-            image type left out of order is not taken.
-        metadata: Added to every run. IMAGE_TYPE_KEY, IMAGE_KEY, GROUP_KEY and
-            IMAGE_DATA_KEY (the detector's name) are set by this plan and replace
-            any value given for them here, as do DARKS_UID_KEY and FLATS_UID_KEY
-            on the projections run when those images are taken.
+        state: Moved to each acquisition's image type before it is acquired.
+        acquisitions: The runs to take, in order. Image types may come in any
+            order and repeat, e.g. flats before and after the projections.
+            Build them with darks, flats and projections, or as
+            (ImageType, Acquire) pairs for custom acquisition.
+        image_data_key: The data key holding the images, recorded on every run.
+        metadata: Added to every run. IMAGE_TYPE_KEY, IMAGE_KEY, GROUP_KEY,
+            GROUP_INDEX_KEY, GROUP_SIZE_KEY and IMAGE_DATA_KEY are set by this
+            plan and replace any value given for them here.
     """
-    _validate(acquire_projections, num_darks, num_flats, order)
+    if not acquisitions:
+        raise ValueError("Nothing to collect: give at least one acquisition")
 
     shared_metadata = {
         **(metadata or {}),
         GROUP_KEY: str(uuid4()),
-        IMAGE_DATA_KEY: detector.name,
+        GROUP_SIZE_KEY: len(acquisitions),
+        IMAGE_DATA_KEY: image_data_key,
     }
-    calibration = {
-        ImageType.DARK: (num_darks, DARKS_UID_KEY),
-        ImageType.FLAT: (num_flats, FLATS_UID_KEY),
-    }
-    calibration_uids: dict[str, str] = {}
 
-    for image_type in order:
-        match image_type:
-            case ImageType.PROJECTION:
-                if acquire_projections is None:
-                    continue
-                yield from _move_to(state, image_type)
-                yield from acquire_projections(
-                    {
-                        **shared_metadata,
-                        **_image_metadata(image_type),
-                        **calibration_uids,
-                    }
-                )
-
-            case ImageType.DARK | ImageType.FLAT:
-                num_images, uid_key = calibration[image_type]
-                if num_images is None:
-                    continue
-                LOGGER.info("Collecting %d %s images.", num_images, image_type.value)
-                yield from _move_to(state, image_type)
-                calibration_uids[uid_key] = yield from count(
-                    [detector],
-                    num=num_images,
-                    md={**shared_metadata, **_image_metadata(image_type)},
-                )
-
-
-def _validate(
-    acquire_projections: AcquireProjections | None,
-    num_darks: int | None,
-    num_flats: int | None,
-    order: Sequence[ImageType],
-) -> None:
-    """Raise ValueError if _tomography's arguments do not describe a valid scan."""
-    for name, num in (("num_darks", num_darks), ("num_flats", num_flats)):
-        if num is not None and num < 1:
-            raise ValueError(f"{name} must be at least 1, or None to skip; got {num}")
-    if len(set(order)) != len(order):
-        raise ValueError(f"order must not repeat an image type; got {order}")
-    collected = {
-        ImageType.DARK: num_darks is not None,
-        ImageType.FLAT: num_flats is not None,
-        ImageType.PROJECTION: acquire_projections is not None,
-    }
-    if not any(collected[image_type] for image_type in order):
-        raise ValueError(
-            "Nothing to collect: give num_darks, num_flats or acquire_projections "
-            f"for at least one image type in order {order}"
+    for index, (image_type, acquire) in enumerate(acquisitions):
+        LOGGER.info(
+            "Acquiring %s (%d of %d).", image_type.value, index + 1, len(acquisitions)
         )
+        yield from _move_to(state, image_type)
+        yield from acquire(
+            {
+                **shared_metadata,
+                **_image_metadata(image_type),
+                GROUP_INDEX_KEY: index,
+            }
+        )
+
+
+def _counted(detectors: Sequence[Readable], num: int) -> Acquire:
+    """Acquire a run of num software-triggered images from detectors."""
+    if num < 1:
+        raise ValueError(f"num must be at least 1; got {num}")
+
+    def acquire(run_metadata: dict[str, Any]) -> MsgGenerator[str]:
+        return (yield from count(list(detectors), num=num, md=run_metadata))
+
+    return acquire
 
 
 def _image_metadata(image_type: ImageType) -> dict[str, Any]:
@@ -279,7 +258,7 @@ def demo_tomography(
 ) -> MsgGenerator[None]:
     """Tomography scan for ViSR demonstrations to visitors.
 
-    Takes any darks and flats, then rotates the sample through a full turn taking
+    Takes darks and flats, then rotates the sample through a full turn taking
     number_of_projections evenly spaced projections. Afterwards the rotation stage
     is wound back to its start angle, whether the scan succeeded or failed.
 
@@ -359,11 +338,13 @@ def demo_tomography(
     # ---- run tomography, then wind back --------------------------------------
     yield from bpp.finalize_wrapper(
         _tomography(
-            detector,
             state,
-            acquire_projections,
-            num_darks=NUM_DARKS,
-            num_flats=NUM_FLATS,
+            [
+                darks([detector], NUM_DARKS),
+                flats([detector], NUM_FLATS),
+                projections(acquire_projections),
+            ],
+            image_data_key=detector.name,
             metadata=metadata,
         ),
         _wind_back(stage, START_ANGLE),

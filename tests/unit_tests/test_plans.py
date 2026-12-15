@@ -1,6 +1,7 @@
 import asyncio
 import unittest.mock
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import ANY, AsyncMock, Mock, patch
@@ -52,6 +53,9 @@ from test_rig_bluesky.tomography_plans import (
     ALVIUM_DETECTOR_DEADTIME,
     ANGULAR_RANGE,
     DETECTOR_TRIGGER_SOURCE,
+    GROUP_INDEX_KEY,
+    GROUP_KEY,
+    GROUP_SIZE_KEY,
     IMAGE_DATA_KEY,
     PANDA_THETA_DATASET,
     ROTATION_ANGLE_KEY,
@@ -59,7 +63,10 @@ from test_rig_bluesky.tomography_plans import (
     SAMPLE_OUT_H,
     START_ANGLE,
     _tomography,
+    darks,
     demo_tomography,
+    flats,
+    projections,
 )
 
 
@@ -580,7 +587,7 @@ async def soft_signal() -> SignalRW[float]:
     return soft_signal
 
 
-def test_tomography_takes_darks_then_flats_then_projections(
+def test_tomography_takes_each_acquisition_in_order_as_its_own_run(
     run_engine: RunEngine, soft_signal: SignalRW[float]
 ):
     state = _FakeState()
@@ -588,30 +595,38 @@ def test_tomography_takes_darks_then_flats_then_projections(
     def acquire_projections(metadata: dict[str, Any]) -> MsgGenerator[None]:
         yield from count([soft_signal], num=4, md=metadata)
 
+    # Flats before and after the projections, with a different count each time
     starts, messages = _run_and_record(
         run_engine,
         _tomography(
-            soft_signal,
             state,
-            acquire_projections,
-            num_darks=2,
-            num_flats=3,
+            [
+                darks([soft_signal], 2),
+                flats([soft_signal], 3),
+                projections(acquire_projections),
+                flats([soft_signal], 5),
+            ],
+            image_data_key="images",
             metadata={"sample": "rock"},
         ),
     )
 
-    darks, flats, projections = starts
-    assert [start["image_type"] for start in starts] == ["dark", "flat", "projection"]
+    assert [start["image_type"] for start in starts] == [
+        "dark",
+        "flat",
+        "projection",
+        "flat",
+    ]
     # NeXus NXtomo image_key: 2 dark, 1 flat, 0 projection
-    assert [start["image_key"] for start in starts] == [2, 1, 0]
-    assert [start["num_points"] for start in starts] == [2, 3, 4]
+    assert [start["image_key"] for start in starts] == [2, 1, 0, 1]
+    assert [start["num_points"] for start in starts] == [2, 3, 4, 5]
     assert all(start["sample"] == "rock" for start in starts)
-    # One group key, shared by every run, and the projections point at their
-    # darks and flats
-    assert len({start["tomography_group"] for start in starts}) == 1
-    assert all(start[IMAGE_DATA_KEY] == soft_signal.name for start in starts)
-    assert projections["darks_uid"] == darks["uid"]
-    assert projections["flats_uid"] == flats["uid"]
+    assert all(start[IMAGE_DATA_KEY] == "images" for start in starts)
+    # One group key, shared by every run, which also records its position in
+    # the group and the group's size
+    assert len({start[GROUP_KEY] for start in starts}) == 1
+    assert [start[GROUP_INDEX_KEY] for start in starts] == [0, 1, 2, 3]
+    assert all(start[GROUP_SIZE_KEY] == 4 for start in starts)
 
     # Each run is preceded by moving the state to its image type
     moves_and_opens = [
@@ -626,7 +641,23 @@ def test_tomography_takes_darks_then_flats_then_projections(
         ("open_run", ()),
         ("set", (ImageType.PROJECTION,)),
         ("open_run", ()),
+        ("set", (ImageType.FLAT,)),
+        ("open_run", ()),
     ]
+
+
+def test_tomography_rejects_no_acquisitions(run_engine: RunEngine):
+    with pytest.raises(ValueError, match="at least one acquisition"):
+        run_engine(_tomography(_FakeState(), [], image_data_key="images"))
+
+
+@pytest.mark.parametrize("acquisition", [darks, flats])
+@pytest.mark.parametrize("num", [0, -1])
+def test_counted_acquisitions_reject_fewer_than_one_image(
+    acquisition: Callable[..., Any], num: int, soft_signal: SignalRW[float]
+):
+    with pytest.raises(ValueError, match="at least 1"):
+        acquisition([soft_signal], num)
 
 
 # ---- demo_tomography ------------------------------------------------------------
@@ -679,11 +710,12 @@ def test_demo_tomography_step_scan(
         ),
     )
 
-    darks, flats, projections = starts
-    assert projections["image_type"] == "projection"
+    # Darks, flats, then projections, as one group of three runs
+    assert [start["image_type"] for start in starts] == ["dark", "flat", "projection"]
+    assert [start[GROUP_INDEX_KEY] for start in starts] == [0, 1, 2]
+    assert all(start[GROUP_SIZE_KEY] == 3 for start in starts)
+    projections = starts[-1]
     assert projections["num_points"] == 30
-    assert projections["darks_uid"] == darks["uid"]
-    assert projections["flats_uid"] == flats["uid"]
 
     # The metadata names the data keys the images and angles are recorded under
     (projections_descriptor,) = (
