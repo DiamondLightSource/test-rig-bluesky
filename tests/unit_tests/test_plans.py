@@ -62,6 +62,8 @@ from test_rig_bluesky.tomography_plans import (
     SAMPLE_IN_H,
     SAMPLE_OUT_H,
     START_ANGLE,
+    THETA_VELOCITY_MARGIN,
+    _fly_frame_period,
     _tomography,
     darks,
     demo_tomography,
@@ -767,11 +769,42 @@ def test_demo_tomography_sets_sample_positions_before_moving_the_state(
     assert sample_x_moves == [SAMPLE_OUT_H, SAMPLE_OUT_H, SAMPLE_IN_H]
 
 
+@pytest.mark.parametrize(
+    "exposure_time, max_velocity, expected_period",
+    [
+        # Detector-limited: exposure plus the detector's deadtime
+        (0.2, 1000.0, 0.2 + ALVIUM_DETECTOR_DEADTIME),
+        (0.001, 1000.0, 0.001 + ALVIUM_DETECTOR_DEADTIME),
+        # Motor-limited: a 1 degree step at 90% of 10 deg/s
+        (0.001, 10.0, 1 / (10.0 * THETA_VELOCITY_MARGIN)),
+    ],
+)
+def test_fly_frame_period_is_as_short_as_the_detector_and_motor_allow(
+    exposure_time: float, max_velocity: float, expected_period: float
+):
+    assert _fly_frame_period(
+        exposure_time, angular_step=1.0, max_velocity=max_velocity
+    ) == pytest.approx(expected_period)
+
+
+def test_fly_frame_period_rejects_an_unset_max_velocity():
+    with pytest.raises(ValueError, match="max_velocity must be positive"):
+        _fly_frame_period(0.1, angular_step=1.0, max_velocity=0.0)
+
+
+@pytest.mark.parametrize(
+    "exposure_time, max_velocity",
+    [(0.2, 1000.0), (0.001, 1000.0), (0.001, 10.0)],
+)
 async def test_demo_tomography_fly_scan(
     run_engine: RunEngine,
     tomography_devices: dict[str, Any],
     tomography_detector: AravisDetector,
+    tomography_stage: XThetaStage,
+    exposure_time: float,
+    max_velocity: float,
 ):
+    set_mock_value(tomography_stage.theta.max_velocity, max_velocity)
     with patch(
         "test_rig_bluesky.tomography_plans.fly_scan", return_value=iter(())
     ) as mock_fly_scan:
@@ -779,7 +812,7 @@ async def test_demo_tomography_fly_scan(
             demo_tomography(
                 **tomography_devices,
                 number_of_projections=30,
-                exposure_time=0.2,
+                exposure_time=exposure_time,
                 scan_type=ScanType.FLY,
             )
         )
@@ -787,14 +820,39 @@ async def test_demo_tomography_fly_scan(
     kwargs = mock_fly_scan.call_args.kwargs
     assert kwargs["metadata"][IMAGE_DATA_KEY] == tomography_detector.name
     assert kwargs["metadata"][ROTATION_ANGLE_KEY] == PANDA_THETA_DATASET
-    assert kwargs["exposure_time"] == 0.2
-    assert kwargs["detector_deadtime"] == ALVIUM_DETECTOR_DEADTIME
     assert kwargs["detector_trigger_source"] == DETECTOR_TRIGGER_SOURCE
-    # A fly scan exposes each frame for exposure_time minus the deadtime, so any
-    # darks and flats are set up to match
-    assert await tomography_detector.driver.acquire_time.get_value() == pytest.approx(
-        0.2 - ALVIUM_DETECTOR_DEADTIME
+    # Each projection takes the shortest period the detector and motor allow
+    frame_period = _fly_frame_period(exposure_time, ANGULAR_RANGE / 30, max_velocity)
+    assert kwargs["exposure_time"] == pytest.approx(frame_period)
+    # fly_scan exposes for exposure_time - detector_deadtime: the requested
+    # exposure, however long the period
+    assert kwargs["exposure_time"] - kwargs["detector_deadtime"] == pytest.approx(
+        exposure_time
     )
+    assert kwargs["detector_deadtime"] >= ALVIUM_DETECTOR_DEADTIME - 1e-12
+    # Never faster than the margin below the motor's max_velocity
+    assert ANGULAR_RANGE / 30 / frame_period <= max_velocity * THETA_VELOCITY_MARGIN
+    # Darks and flats are exposed for the same time as the projections
+    assert await tomography_detector.driver.acquire_time.get_value() == pytest.approx(
+        exposure_time
+    )
+
+
+def test_demo_tomography_fly_scan_fails_before_acquiring_if_max_velocity_unset(
+    run_engine: RunEngine,
+    tomography_devices: dict[str, Any],
+    tomography_stage: XThetaStage,
+):
+    set_mock_value(tomography_stage.theta.max_velocity, 0.0)
+    starts: list[dict[str, Any]] = []
+    run_engine.subscribe(lambda name, doc: starts.append(doc), "start")
+    with pytest.raises(ValueError, match="max_velocity must be positive"):
+        run_engine(
+            demo_tomography(
+                **tomography_devices, number_of_projections=30, scan_type=ScanType.FLY
+            )
+        )
+    assert starts == []
 
 
 def test_demo_tomography_winds_back_when_the_scan_fails(

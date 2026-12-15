@@ -178,9 +178,25 @@ NumProjections = Annotated[
     ),
 ]
 
+MIN_EXPOSURE_TIME = 0.001  # seconds
+MAX_EXPOSURE_TIME = 1.0  # seconds
+
+ExposureTime = Annotated[
+    float,
+    Field(
+        ge=MIN_EXPOSURE_TIME,
+        le=MAX_EXPOSURE_TIME,
+        description="Detector exposure per image, in seconds",
+    ),
+]
+
 # TODO: conservative estimates for now
 ALVIUM_ACQUIRE_PERIOD_PAD = 25e-3
 ALVIUM_DETECTOR_DEADTIME = 25e-3
+
+# A fly scan rotates at no more than this fraction of the rotation motor's
+# max_velocity
+THETA_VELOCITY_MARGIN = 0.9
 
 DETECTOR_TRIGGER = DetectorTrigger.EXTERNAL_EDGE
 
@@ -236,6 +252,25 @@ def _projection_spec(
     return Line(stage.theta, start_angle, last_angle, number_of_projections)  # type: ignore
 
 
+def _fly_frame_period(
+    exposure_time: float, angular_step: float, max_velocity: float
+) -> float:
+    """The time per projection in a fly scan, as short as the rig allows.
+
+    Limited by the detector, which needs ALVIUM_DETECTOR_DEADTIME between
+    exposures, and by the rotation motor, which must not exceed
+    THETA_VELOCITY_MARGIN of its max_velocity.
+    """
+    if max_velocity <= 0:
+        raise ValueError(
+            f"The rotation motor's max_velocity must be positive; got {max_velocity}"
+        )
+    return max(
+        exposure_time + ALVIUM_DETECTOR_DEADTIME,
+        angular_step / (max_velocity * THETA_VELOCITY_MARGIN),
+    )
+
+
 def _wind_back(stage: XThetaStage, start_angle: float) -> MsgGenerator[None]:
     # unwind to leave the stage where the next scan expects it.
     # currently this winds back the full rotation but should look
@@ -251,7 +286,7 @@ def demo_tomography(
     pmac: PmacIO = pmac,
     pandabrick: HDFPanda = pandabrick,
     number_of_projections: NumProjections = 360,
-    exposure_time: float = 0.1,
+    exposure_time: ExposureTime = 0.1,
     metadata: dict[str, Any] | None = None,
     *,
     scan_type: ScanType,
@@ -267,10 +302,11 @@ def demo_tomography(
             Its sample in/out positions are set to SAMPLE_IN_H and SAMPLE_OUT_H.
         number_of_projections: Number of projections over the full turn, from 30
             to 1440.
-        exposure_time: Time per projection, in seconds. In a fly scan this is the
-            time per frame, and the detector exposes for it minus the detector
-            deadtime; darks and flats are exposed for the same time as the
-            projections.
+        exposure_time: Detector exposure per image, in seconds, from 0.001 to 1.
+            Darks and flats are exposed for the same time as the projections. A
+            fly scan takes each projection as fast as the detector and the
+            rotation motor allow, whatever the exposure, so a short exposure
+            reduces motion blur rather than speeding the scan up beyond them.
         metadata: Added to every run.
         scan_type: FLY rotates continuously, triggering the detector as it goes.
             STEP stops at each angle to take each projection.
@@ -283,12 +319,7 @@ def demo_tomography(
     )
 
     # ---- set up detector and stage -------------------------------------------
-    detector_exposure = (
-        exposure_time - ALVIUM_DETECTOR_DEADTIME
-        if scan_type == ScanType.FLY
-        else exposure_time
-    )
-    yield from _setup_detector(detector, detector_exposure)
+    yield from _setup_detector(detector, exposure_time)
     yield from load_settings(
         device=stage,
         design_name="tomography_stage_baseline",
@@ -297,6 +328,18 @@ def demo_tomography(
 
     # ---- define projections and move to start --------------------------------
     spec = _projection_spec(stage, number_of_projections, ANGULAR_RANGE, START_ANGLE)
+    frame_period: float | None = None
+    if scan_type == ScanType.FLY:
+        # Worked out before anything is acquired, so a bad max_velocity fails
+        # before the darks and flats rather than after them
+        max_velocity = yield from bps.rd(stage.theta.max_velocity)
+        angular_step = ANGULAR_RANGE / number_of_projections
+        frame_period = _fly_frame_period(exposure_time, angular_step, max_velocity)
+        LOGGER.info(
+            "Fly scan: %.4f s per projection, rotating at %.2f deg/s.",
+            frame_period,
+            angular_step / frame_period,
+        )
     yield from bps.mv(stage.theta, START_ANGLE, group="initial_move")
 
     # ---- define how projections are acquired ---------------------------------
@@ -311,14 +354,18 @@ def demo_tomography(
         }
 
         if scan_type == ScanType.FLY:
+            assert frame_period is not None  # worked out above for fly scans
             LOGGER.info("Performing a tomography fly scan.")
             yield from fly_scan(
                 spec,
                 detector,
                 pmac=pmac,
                 pandabrick=pandabrick,
-                exposure_time=exposure_time,
-                detector_deadtime=ALVIUM_DETECTOR_DEADTIME,
+                # fly_scan exposes for exposure_time - detector_deadtime, so
+                # passing the frame period and the gap between exposures gives
+                # the requested exposure
+                exposure_time=frame_period,
+                detector_deadtime=frame_period - exposure_time,
                 detector_trigger=DETECTOR_TRIGGER,
                 detector_trigger_source=DETECTOR_TRIGGER_SOURCE,
                 pandabrick_whitelist=PANDA_WHITELIST,
