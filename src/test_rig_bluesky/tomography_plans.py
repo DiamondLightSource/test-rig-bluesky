@@ -19,7 +19,7 @@ from ophyd_async.fastcs.panda import HDFPanda
 from pydantic import Field
 from scanspec.specs import Line, Spec
 
-from .plans import ScanType, fly_scan, load_settings, pandabrick, pmac, serialize_spec
+from .plans import ScanType, fly_scan, load_settings, pandabrick, pmac, spec_metadata
 
 LOGGER = logging.getLogger(__name__)
 
@@ -159,7 +159,7 @@ def tomography(
 
     if metadata is None:
         metadata = {}
-    metadata["spec"] = serialize_spec(spec)
+    metadata.update(spec_metadata(spec))
     # Tells the workflow which calibration images belong with these projections.
     metadata[LIGHT_SOURCE_KEY] = light_source.value
 

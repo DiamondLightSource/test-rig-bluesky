@@ -1,6 +1,8 @@
 import logging
 import math
+from collections.abc import Iterable
 from enum import StrEnum
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +112,41 @@ def serialize_spec(spec: Spec[Any]) -> Any:
     which axis is which.
     """
     return spec.serialize()
+
+
+def spec_metadata(spec: Spec[Any]) -> dict[str, Any]:
+    """Start-document metadata describing a scan's spec.
+
+    ``spec`` is the serialized spec and ``spec_version`` the version of scanspec
+    that serialized it, so consumers know which format to read it with.
+    """
+    return {"spec": serialize_spec(spec), "spec_version": version("scanspec")}
+
+
+def reshape_hints(
+    spec: Spec[Any],
+    fields: Iterable[str],
+    *,
+    readbacks_in_spec_frame: bool,
+) -> dict[str, Any]:
+    """Start-document hints for a generic tiled reshape route (``start["reshape"]``).
+
+    They say what to show of a scan laid out along ``spec``, so that a run can be
+    previewed as a grid with no further parameters.
+
+    ``fields`` are the data keys to show (scalar per point). With
+    ``readbacks_in_spec_frame`` each spec axis is recorded in the run under its own
+    name, in the spec's coordinates, so that readback positions the points; otherwise
+    no readback is known to be in the spec's frame, and the setpoints do.
+    """
+    hints: dict[str, Any] = {"fields": list(fields)}
+    if readbacks_in_spec_frame:
+        axes = [axis if isinstance(axis, str) else axis.name for axis in spec.axes()]
+        hints["axes"] = [{"spec_axis": axis, "data_key": axis} for axis in axes]
+        hints["positions"] = "readbacks"
+    else:
+        hints["positions"] = "setpoints"
+    return hints
 
 
 # @attach_data_session_metadata_decorator()
