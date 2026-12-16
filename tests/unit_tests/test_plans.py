@@ -28,6 +28,7 @@ from test_rig_bluesky.plans import (
     ScanType,
     fly_scan,
     load_settings,
+    reshape_hints,
     save_settings,
     serialize_spec,
     snapshot,
@@ -38,6 +39,7 @@ from test_rig_bluesky.spectroscopy_plans import (
     demo_spectroscopy,
     spectroscopy,
 )
+from test_rig_bluesky.tomography_plans import LightSource, tomography
 
 
 @pytest.fixture
@@ -467,3 +469,194 @@ def test_pandabox_baseline_captures_diodes_under_their_names(
     assert datasets["fmc_in.val5_dataset"] == spectroscopy_diodes.red.name
     assert datasets["fmc_in.val6_dataset"] == spectroscopy_diodes.green.name
     assert datasets["fmc_in.val7_dataset"] == spectroscopy_diodes.blue.name
+
+
+COLOUR_TOTALS = ["BlueTotal", "GreenTotal", "RedTotal"]
+
+
+def test_reshape_hints_on_readbacks_in_the_spec_frame(sample_stage: XYZStage):
+    spec = Line(sample_stage.y, 0, 5, 5) * ~Line(sample_stage.x, 0, 5, 5)
+
+    assert reshape_hints(spec, ["det"], readbacks_in_spec_frame=True) == {
+        "fields": ["det"],
+        "axes": [
+            {"spec_axis": "spectroscopy_stage-y", "data_key": "spectroscopy_stage-y"},
+            {"spec_axis": "spectroscopy_stage-x", "data_key": "spectroscopy_stage-x"},
+        ],
+        "positions": "readbacks",
+    }
+
+
+def test_reshape_hints_on_setpoints(sample_stage: XYZStage):
+    spec = Line(sample_stage.x, 0, 5, 5)
+
+    assert reshape_hints(spec, ["det"], readbacks_in_spec_frame=False) == {
+        "fields": ["det"],
+        "positions": "setpoints",
+    }
+
+
+def test_reshape_hints_accept_a_deserialized_spec(sample_stage: XYZStage):
+    spec = Spec.deserialize(serialize_spec(Line(sample_stage.x, 0, 5, 5)))
+
+    hints = reshape_hints(spec, ["det"], readbacks_in_spec_frame=True)
+
+    assert hints["axes"] == [
+        {"spec_axis": "spectroscopy_stage-x", "data_key": "spectroscopy_stage-x"}
+    ]
+
+
+def test_spectroscopy_step_scan_hints_the_totals_on_the_stage_readbacks(
+    run_engine: RunEngine,
+    spectroscopy_detector: AravisDetector,
+    sample_stage: XYZStage,
+    pandabrick: HDFPanda,
+    spectroscopy_diodes: RGBDiodes,
+):
+    docs = defaultdict(list)
+    run_engine.subscribe(lambda name, doc: docs[name].append(doc))
+
+    run_engine(
+        spectroscopy(
+            spectroscopy_detector=spectroscopy_detector,
+            sample_stage=sample_stage,
+            pandabrick=pandabrick,
+            spectroscopy_diodes=spectroscopy_diodes,
+            spec=Line(sample_stage.y, 0, 5, 3) * ~Line(sample_stage.x, 0, 5, 4),
+            scan_type=ScanType.STEP,
+        )
+    )
+
+    (start,) = docs["start"]
+    assert start["reshape"] == {
+        "fields": COLOUR_TOTALS,
+        "axes": [
+            {"spec_axis": "spectroscopy_stage-y", "data_key": "spectroscopy_stage-y"},
+            {"spec_axis": "spectroscopy_stage-x", "data_key": "spectroscopy_stage-x"},
+        ],
+        "positions": "readbacks",
+    }
+    # the hints name data keys the run records
+    data_keys = docs["descriptor"][0]["data_keys"]
+    assert set(start["reshape"]["fields"]) <= set(data_keys)
+    assert {a["data_key"] for a in start["reshape"]["axes"]} <= set(data_keys)
+    assert start["spec"] == serialize_spec(
+        Line(sample_stage.y, 0, 5, 3) * ~Line(sample_stage.x, 0, 5, 4)
+    )
+
+
+def test_spectroscopy_fly_scan_hints_the_totals_on_setpoints(
+    run_engine: RunEngine,
+    spectroscopy_detector: AravisDetector,
+    sample_stage: XYZStage,
+    pandabrick: HDFPanda,
+    pandabox: HDFPanda,
+    spectroscopy_diodes: RGBDiodes,
+):
+    with (
+        unittest.mock.patch(
+            "test_rig_bluesky.spectroscopy_plans.load_panda_settings",
+            return_value=iter(()),
+        ),
+        unittest.mock.patch(
+            "test_rig_bluesky.spectroscopy_plans.fly_scan", return_value=iter(())
+        ) as mock_fly_scan,
+    ):
+        run_engine(
+            spectroscopy(
+                spectroscopy_detector=spectroscopy_detector,
+                sample_stage=sample_stage,
+                pandabrick=pandabrick,
+                pandabox=pandabox,
+                spectroscopy_diodes=spectroscopy_diodes,
+                scan_type=ScanType.FLY,
+            )
+        )
+
+    assert mock_fly_scan.call_args.kwargs["metadata"]["reshape"] == {
+        "fields": COLOUR_TOTALS,
+        "positions": "setpoints",
+    }
+
+
+def test_demo_spectroscopy_hints_the_totals_on_the_square_grid(
+    run_engine: RunEngine,
+    spectroscopy_detector: AravisDetector,
+    sample_stage: XYZStage,
+    pandabrick: HDFPanda,
+    spectroscopy_diodes: RGBDiodes,
+):
+    docs = defaultdict(list)
+    run_engine.subscribe(lambda name, doc: docs[name].append(doc))
+
+    run_engine(
+        demo_spectroscopy(
+            spectroscopy_detector=spectroscopy_detector,
+            sample_stage=sample_stage,
+            pandabrick=pandabrick,
+            spectroscopy_diodes=spectroscopy_diodes,
+            total_number_of_scan_points=4,
+            scan_type=ScanType.STEP,
+        )
+    )
+
+    (start,) = docs["start"]
+    assert start["reshape"]["fields"] == COLOUR_TOTALS
+    assert [a["spec_axis"] for a in start["reshape"]["axes"]] == [
+        "spectroscopy_stage-y",
+        "spectroscopy_stage-x",
+    ]
+
+
+def test_spectroscopy_keeps_hints_the_caller_gave(
+    run_engine: RunEngine,
+    spectroscopy_detector: AravisDetector,
+    sample_stage: XYZStage,
+    pandabrick: HDFPanda,
+    spectroscopy_diodes: RGBDiodes,
+):
+    docs = defaultdict(list)
+    run_engine.subscribe(lambda name, doc: docs[name].append(doc))
+
+    run_engine(
+        spectroscopy(
+            spectroscopy_detector=spectroscopy_detector,
+            sample_stage=sample_stage,
+            pandabrick=pandabrick,
+            spectroscopy_diodes=spectroscopy_diodes,
+            metadata={"reshape": {"fields": ["RedTotal"]}},
+            scan_type=ScanType.STEP,
+        )
+    )
+
+    assert docs["start"][0]["reshape"] == {"fields": ["RedTotal"]}
+
+
+def test_tomography_writes_no_reshape_hints(
+    run_engine: RunEngine,
+    pandabrick: HDFPanda,
+):
+    # Each point is a whole projection image, not a scalar the route can lay out
+    detector = b01_1.tomography_detector.build(connect_immediately=True, mock=True)
+    _mock_detector_behavior(detector)
+    stage = b01_1.tomography_stage.build(connect_immediately=True, mock=True)
+    docs = defaultdict(list)
+    run_engine.subscribe(lambda name, doc: docs[name].append(doc))
+
+    with unittest.mock.patch(
+        "test_rig_bluesky.tomography_plans.load_settings", return_value=iter(())
+    ):
+        run_engine(
+            tomography(
+                LightSource.LED,
+                tomography_detector=detector,
+                tomography_stage=stage,  # type: ignore
+                pandabrick=pandabrick,
+                spec=Line(stage.theta, 0, 10, 3),  # type: ignore
+                scan_type=ScanType.STEP,
+            )
+        )
+
+    (start,) = docs["start"]
+    assert "spec" in start
+    assert "reshape" not in start

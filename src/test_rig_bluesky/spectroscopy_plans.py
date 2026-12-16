@@ -30,6 +30,7 @@ from .plans import (
     load_settings,
     pandabrick,
     pmac,
+    reshape_hints,
     spec_metadata,
 )
 
@@ -170,6 +171,17 @@ def spectroscopy(
     if metadata is None:
         metadata = {}
     metadata.update(spec_metadata(spec))
+    # What to show of the run: the camera's colour totals. A step scan records the
+    # stage's readbacks under the motors' own names; a fly scan's only position
+    # readbacks are the PandA encoders, whose frame is not the spec's.
+    metadata.setdefault(
+        "reshape",
+        reshape_hints(
+            spec,
+            [param.name for param in params],
+            readbacks_in_spec_frame=scan_type == ScanType.STEP,
+        ),
+    )
 
     if scan_type == ScanType.FLY:
         LOGGER.info("Performing a fly scan.")
