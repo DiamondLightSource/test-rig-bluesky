@@ -30,7 +30,7 @@ from .plans import (
     load_settings,
     pandabrick,
     pmac,
-    serialize_spec,
+    spec_metadata,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -169,7 +169,7 @@ def spectroscopy(
     # write json-serializable form of spec into metadata
     if metadata is None:
         metadata = {}
-    metadata["spec"] = serialize_spec(spec)
+    metadata.update(spec_metadata(spec))
 
     if scan_type == ScanType.FLY:
         LOGGER.info("Performing a fly scan.")

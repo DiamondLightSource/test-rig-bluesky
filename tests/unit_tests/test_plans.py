@@ -1,6 +1,7 @@
 import asyncio
 import unittest.mock
 from collections import defaultdict
+from importlib.metadata import version
 from pathlib import Path
 from unittest.mock import ANY, AsyncMock, Mock, patch
 
@@ -30,6 +31,7 @@ from test_rig_bluesky.plans import (
     save_settings,
     serialize_spec,
     snapshot,
+    spec_metadata,
 )
 from test_rig_bluesky.spectroscopy_plans import (
     PANDABOX_WHITELIST,
@@ -310,6 +312,17 @@ def test_demo_spectroscopy():
         fake_stage.x, 0.0, 5.0, 5
     )
     assert called_kwargs["scan_type"] == ScanType.FLY
+
+
+def test_spec_metadata_records_the_scanspec_version(sample_stage: XYZStage):
+    spec = Line(sample_stage.x, 0, 5, 10)
+
+    metadata = spec_metadata(spec)
+
+    assert metadata == {
+        "spec": serialize_spec(spec),
+        "spec_version": version("scanspec"),
+    }
 
 
 def test_serialize_spec_names_device_axes(sample_stage: XYZStage):
