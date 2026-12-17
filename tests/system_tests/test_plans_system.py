@@ -117,14 +117,16 @@ def test_generic_scan(
 def test_spectroscopy_re():
     run_engine = RunEngine()
     spectroscopy_detector = b01_1.spectroscopy_detector.build(connect_immediately=True)
-    sample_stage = b01_1.spectroscopy_stage.build(connect_immediately=True)
+    spectroscopy_stage = b01_1.spectroscopy_stage.build(connect_immediately=True)
 
-    scan_spec = Line(sample_stage.y, 0, 5, 50) * Line(sample_stage.x, 2, 5, 30)
+    scan_spec = Line(spectroscopy_stage.y, 0, 5, 50) * Line(
+        spectroscopy_stage.x, 2, 5, 30
+    )
 
     run_engine(
         spectroscopy(
             spectroscopy_detector=spectroscopy_detector,
-            sample_stage=sample_stage,
+            spectroscopy_stage=spectroscopy_stage,
             spec=scan_spec,
             scan_type=ScanType.FLY,
         )
@@ -168,15 +170,44 @@ def test_spectroscopy_re_run_engine():
     run_engine = RunEngine()
 
     spectroscopy_detector = b01_1.spectroscopy_detector.build(connect_immediately=True)
-    sample_stage = b01_1.spectroscopy_stage.build(connect_immediately=True)
+    spectroscopy_stage = b01_1.spectroscopy_stage.build(connect_immediately=True)
 
-    scan_spec = Line(sample_stage.y, 0, 5, 50) * Line(sample_stage.x, 2, 5, 30)
+    scan_spec = Line(spectroscopy_stage.y, 0, 5, 50) * Line(
+        spectroscopy_stage.x, 2, 5, 30
+    )
 
     run_engine(
         spectroscopy(
             spectroscopy_detector=spectroscopy_detector,
-            sample_stage=sample_stage,
+            spectroscopy_stage=spectroscopy_stage,
             spec=scan_spec,
             scan_type=ScanType.STEP,
         )
     )
+
+
+@pytest.mark.parametrize(
+    "scan_type, timeout",
+    [(ScanType.STEP, 300), (ScanType.FLY, 120)],
+)
+def test_demo_tomography(
+    bluesky_plan_runner: BlueskyPlanRunner,
+    latest_commissioning_instrument_session: str,
+    scan_type: ScanType,
+    timeout: float,
+):
+    number_of_projections = 30
+    events = bluesky_plan_runner.run(
+        TaskRequest(
+            name="demo_tomography",
+            params={
+                "scan_type": scan_type.value,
+                "number_of_projections": number_of_projections,
+            },
+            instrument_session=latest_commissioning_instrument_session,
+        ),
+        timeout=timeout,
+    )
+
+    # The projections run is always the last, after any darks and flats
+    assert events["FINISHED"][-1]["scanDimensions"] == [number_of_projections]

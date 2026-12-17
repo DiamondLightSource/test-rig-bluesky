@@ -1,19 +1,22 @@
 """Bluesky plans for tomography experiments."""
 
 import logging
-from enum import StrEnum
+from collections.abc import Callable, Sequence
 from typing import Annotated, Any
+from uuid import uuid4
 
 import bluesky.plan_stubs as bps
 import bluesky.preprocessors as bpp
 from bluesky.plans import count
-from bluesky.protocols import Movable
+from bluesky.protocols import Movable, Readable
 from bluesky.utils import MsgGenerator
 from dodal.common import inject
+from dodal.common.enums import ImageType
+from dodal.devices.beamlines.b01_1.tomography_state import TomographyState
+from dodal.devices.motors import XThetaStage
 from dodal.plans import spec_scan
 from ophyd_async.core import DetectorTrigger
 from ophyd_async.epics.adaravis import AravisDetector
-from ophyd_async.epics.motor import Motor
 from ophyd_async.epics.pmac import PmacIO
 from ophyd_async.fastcs.panda import HDFPanda
 from pydantic import Field
@@ -23,22 +26,146 @@ from .plans import ScanType, fly_scan, load_settings, pandabrick, pmac, serializ
 
 LOGGER = logging.getLogger(__name__)
 
-# pmac and pandabrick come from plans.py
+
+# ======================================================================================
+# GENERIC LIBRARY FILES
+# ======================================================================================
+
+# Metadata key holding the run's ImageType, as its readable string value
+IMAGE_TYPE_KEY = "image_type"
+# Metadata key holding the run's NeXus NXtomo image_key, the integer that
+# tomography reconstruction software uses to tell the image types apart
+IMAGE_KEY = "image_key"
+NXTOMO_IMAGE_KEYS: dict[ImageType, int] = {
+    ImageType.PROJECTION: 0,
+    ImageType.FLAT: 1,
+    ImageType.DARK: 2,
+}
+# Shared by all the runs of one tomography scan
+GROUP_KEY = "tomography_group"
+# The run's position in its group, from 0, and the number of runs in the group,
+# so consumers such as Tiled can order the runs and tell when a scan is complete
+GROUP_INDEX_KEY = "tomography_group_index"
+GROUP_SIZE_KEY = "tomography_group_size"
+# Name the data keys holding the images and, on projections runs, the rotation
+# angles, so consumers such as Tiled need not guess them: they differ between
+# scan types (a fly scan records the angle from the PandA's encoder, a step scan
+# from the stage's motor)
+IMAGE_DATA_KEY = "image_data_key"
+ROTATION_ANGLE_KEY = "rotation_angle_key"
+
+# Acquires one run, given the metadata to put on it
+Acquire = Callable[[dict[str, Any]], MsgGenerator[Any]]
+# An image type, and how to acquire a run of it
+Acquisition = tuple[ImageType, Acquire]
+
+
+def darks(detectors: Sequence[Readable], num: int) -> Acquisition:
+    """A run of num darks, taken with count."""
+    return ImageType.DARK, _counted(detectors, num)
+
+
+def flats(detectors: Sequence[Readable], num: int) -> Acquisition:
+    """A run of num flats, taken with count."""
+    return ImageType.FLAT, _counted(detectors, num)
+
+
+def projections(acquire: Acquire) -> Acquisition:
+    """A run of projections, acquired by the given callable."""
+    return ImageType.PROJECTION, acquire
+
+
+def _tomography(
+    state: Movable[ImageType],
+    acquisitions: Sequence[Acquisition],
+    *,
+    image_data_key: str,
+    metadata: dict[str, Any] | None = None,
+) -> MsgGenerator[None]:
+    """Take each acquisition in order, as separate runs sharing a group key.
+
+    Args:
+        state: Moved to each acquisition's image type before it is acquired.
+        acquisitions: The runs to take, in order. Image types may come in any
+            order and repeat, e.g. flats before and after the projections.
+            Build them with darks, flats and projections, or as
+            (ImageType, Acquire) pairs for custom acquisition.
+        image_data_key: The data key holding the images, recorded on every run.
+        metadata: Added to every run. IMAGE_TYPE_KEY, IMAGE_KEY, GROUP_KEY,
+            GROUP_INDEX_KEY, GROUP_SIZE_KEY and IMAGE_DATA_KEY are set by this
+            plan and replace any value given for them here.
+    """
+    if not acquisitions:
+        raise ValueError("Nothing to collect: give at least one acquisition")
+
+    shared_metadata = {
+        **(metadata or {}),
+        GROUP_KEY: str(uuid4()),
+        GROUP_SIZE_KEY: len(acquisitions),
+        IMAGE_DATA_KEY: image_data_key,
+    }
+
+    for index, (image_type, acquire) in enumerate(acquisitions):
+        LOGGER.info(
+            "Acquiring %s (%d of %d).", image_type.value, index + 1, len(acquisitions)
+        )
+        yield from _move_to(state, image_type)
+        yield from acquire(
+            {
+                **shared_metadata,
+                **_image_metadata(image_type),
+                GROUP_INDEX_KEY: index,
+            }
+        )
+
+
+def _counted(detectors: Sequence[Readable], num: int) -> Acquire:
+    """Acquire a run of num software-triggered images from detectors."""
+    if num < 1:
+        raise ValueError(f"num must be at least 1; got {num}")
+
+    def acquire(run_metadata: dict[str, Any]) -> MsgGenerator[str]:
+        return (yield from count(list(detectors), num=num, md=run_metadata))
+
+    return acquire
+
+
+def _image_metadata(image_type: ImageType) -> dict[str, Any]:
+    """The metadata that says which type of image a run holds."""
+    return {
+        IMAGE_TYPE_KEY: image_type.value,
+        IMAGE_KEY: NXTOMO_IMAGE_KEYS[image_type],
+    }
+
+
+def _move_to(state: Movable[ImageType], image_type: ImageType) -> MsgGenerator[None]:
+    yield from bps.mv(state, image_type, group=f"move_to_{image_type.value}")
+
+
+# ======================================================================================
+# ViSR tomography_plans.py
+# ======================================================================================
+
 tomography_detector = inject("tomography_detector")
 tomography_stage = inject("tomography_stage")
+tomography_state = inject("tomography_state")
 
+# Tomography stage x positions, in mm
+SAMPLE_IN_BEAM_H = -9.0
+SAMPLE_OUT_OF_BEAM_H = 35.0
+SAMPLE_OUT_OF_BATH_H = 85.0
 
-class LightSource(StrEnum):
-    """The illumination in use."""
+# The pandabrick dataset the rotation encoder is captured into in a fly scan,
+# as named in pandabrick_baseline.yaml (incenc.8.val_dataset)
+PANDA_THETA_DATASET = "THETA"
 
-    LED = "led"
-    SR = "sr"
-    DARK = "dark"
+# The Alvium's trigger input is the Line0 GPIO
+DETECTOR_TRIGGER_SOURCE = "Line0"
 
-
-# Metadata keys the reconstruction workflow reads to pair projections with the
-# calibration images taken under the same illumination
-LIGHT_SOURCE_KEY = "light_source"
+START_ANGLE = 0.0  # degrees
+ANGULAR_RANGE = 360.0  # degrees
+NUM_DARKS: int = 3
+NUM_FLATS: int = 3
 
 MIN_PROJECTIONS = 30
 MAX_PROJECTIONS = 1440
@@ -52,12 +179,27 @@ NumProjections = Annotated[
     ),
 ]
 
+MIN_EXPOSURE_TIME = 0.001  # seconds
+MAX_EXPOSURE_TIME = 1.0  # seconds
+
+ExposureTime = Annotated[
+    float,
+    Field(
+        ge=MIN_EXPOSURE_TIME,
+        le=MAX_EXPOSURE_TIME,
+        description="Detector exposure per image, in seconds",
+    ),
+]
 
 # TODO: conservative estimates for now
-MAKO_ACQUIRE_PERIOD_PAD = 25e-3
-MAKO_DETECTOR_DEADTIME = 25e-3
+ALVIUM_ACQUIRE_PERIOD_PAD = 25e-3
+ALVIUM_DETECTOR_DEADTIME = 25e-3
 
-TOMOGRAPHY_DETECTOR_TRIGGER = DetectorTrigger.EXTERNAL_EDGE
+# A fly scan rotates at no more than this fraction of the rotation motor's
+# max_velocity
+THETA_VELOCITY_MARGIN = 0.9
+
+DETECTOR_TRIGGER = DetectorTrigger.EXTERNAL_EDGE
 
 DETECTOR_WHITELIST = [
     "hdf-nd_array_port",
@@ -67,169 +209,202 @@ DETECTOR_WHITELIST = [
     "driver-trigger_source",
 ]
 
-TOMOGRAPHY_STAGE_WHITELIST = [
-    "acceleration_time",
-    "velocity",
+STAGE_WHITELIST = [
+    "theta-acceleration_time",
+    "theta-velocity",
 ]
 
-# TODO: confirm which PandA encoder input the rotation axis is wired to.
 PANDA_WHITELIST = ["incenc-8-val_dataset"]
 
 
 def _setup_detector(
-    detector: AravisDetector,
-    exposure_time: float,
+    detector: AravisDetector, exposure_time: float
 ) -> MsgGenerator[None]:
     """Put the detector in its scanning state."""
+    # ---- load baseline settings ----------------------------------------------
     yield from load_settings(
         device=detector,
         design_name="tomography_detector_baseline",
         whitelist_pvs=DETECTOR_WHITELIST,
     )
 
+    # ---- set exposure --------------------------------------------------------
     # mv rather than prepare, because prepare cannot be used outside a run.
     # See: https://github.com/DiamondLightSource/blueapi/issues/1211
     yield from bps.mv(
         *(detector.driver.acquire_time, exposure_time),
         *(
             detector.driver.acquire_period,
-            exposure_time + MAKO_ACQUIRE_PERIOD_PAD,
+            exposure_time + ALVIUM_ACQUIRE_PERIOD_PAD,
         ),
-        group="tomography_detector_acquire",
+        group="detector_acquire",
     )
 
 
-# @attach_data_session_metadata_decorator()
-def darks_flats(
-    light_source: LightSource,
-    tomography_detector: AravisDetector = tomography_detector,
-    num_images: int = 20,
-    exposure_time: float = 0.1,
-    metadata: dict[str, Any] | None = None,
-) -> MsgGenerator[None]:
-    """Collect flat or dark field images for the reconstruction to normalise with.
+def _projection_spec(
+    stage: XThetaStage,
+    number_of_projections: int,
+    angular_range: float,
+    start_angle: float,
+) -> Spec[Movable]:
+    """number_of_projections evenly spaced over angular_range from start_angle."""
+    angular_step = angular_range / number_of_projections
+    last_angle = start_angle + angular_range - angular_step
+    return Line(stage.theta, start_angle, last_angle, number_of_projections)  # type: ignore
 
-    Recorded in the run's metadata under "light_source" so the workflow can find
-    the right images for a given scan. LightSource.NONE means the beam is off,
-    i.e. dark fields, and one such set serves every illumination.
 
-    :param light_source: illumination the images are taken under, or
-        LightSource.NONE for dark fields.
+def _fly_frame_period(
+    exposure_time: float, angular_step: float, max_velocity: float
+) -> float:
+    """The time per projection in a fly scan, as short as the rig allows.
+
+    Limited by the detector, which needs ALVIUM_DETECTOR_DEADTIME between
+    exposures, and by the rotation motor, which must not exceed
+    THETA_VELOCITY_MARGIN of its max_velocity.
     """
-    run_metadata: dict[str, Any] = {LIGHT_SOURCE_KEY: light_source.value}
-    run_metadata.update(metadata or {})
-
-    if light_source is LightSource.DARK:
-        LOGGER.info("Collecting %d dark images.", num_images)
-    else:
-        LOGGER.info(
-            "Collecting %d flat images under %s illumination.",
-            num_images,
-            light_source.value,
+    if max_velocity <= 0:
+        raise ValueError(
+            f"The rotation motor's max_velocity must be positive; got {max_velocity}"
         )
-
-    yield from _setup_detector(tomography_detector, exposure_time)
-
-    yield from count([tomography_detector], num=num_images, md=run_metadata)
-
-
-def tomography(
-    light_source: LightSource,
-    tomography_detector: AravisDetector = tomography_detector,
-    tomography_stage: Motor = tomography_stage,
-    pmac: PmacIO = pmac,
-    pandabrick: HDFPanda = pandabrick,
-    exposure_time: float = 0.1,
-    spec: Spec[Movable] | None = None,
-    metadata: dict[str, Any] | None = None,
-    *,
-    scan_type: ScanType,
-) -> MsgGenerator[None]:
-    """Do a tomography scan."""
-    yield from _setup_detector(tomography_detector, exposure_time)
-
-    yield from load_settings(
-        device=tomography_stage,
-        design_name="tomography_stage_baseline",
-        whitelist_pvs=TOMOGRAPHY_STAGE_WHITELIST,
+    return max(
+        exposure_time + ALVIUM_DETECTOR_DEADTIME,
+        angular_step / (max_velocity * THETA_VELOCITY_MARGIN),
     )
 
-    # One projection per degree over a full rotation
-    spec = spec or Line(tomography_stage, 0, 359, 360)  # type: ignore
 
-    if metadata is None:
-        metadata = {}
-    metadata["spec"] = serialize_spec(spec)
-    # Tells the workflow which calibration images belong with these projections.
-    metadata[LIGHT_SOURCE_KEY] = light_source.value
-
-    if scan_type == ScanType.FLY:
-        LOGGER.info("Performing a tomography fly scan.")
-        yield from fly_scan(
-            spec,
-            tomography_detector,
-            pmac=pmac,
-            pandabrick=pandabrick,
-            exposure_time=exposure_time,
-            detector_deadtime=MAKO_DETECTOR_DEADTIME,
-            detector_trigger=TOMOGRAPHY_DETECTOR_TRIGGER,
-            pandabrick_whitelist=PANDA_WHITELIST,
-            plan_name="tomography_fly_scan",
-            metadata=metadata,
-        )
-    elif scan_type == ScanType.STEP:
-        LOGGER.info("Performing a tomography step scan.")
-        yield from spec_scan(
-            {tomography_detector, tomography_stage},
-            spec,  # type: ignore
-            metadata=metadata,
-        )
+def _wind_back(stage: XThetaStage, start_angle: float) -> MsgGenerator[None]:
+    # unwind to leave the stage where the next scan expects it.
+    # currently this winds back the full rotation but should look
+    # into changing it so that we just advance one step to the
+    # beginning again and reset the angle to 0?
+    yield from bps.mv(stage.theta, start_angle, group="wind_back")
 
 
 def demo_tomography(
-    light_source: LightSource,
-    tomography_detector: AravisDetector = tomography_detector,
-    tomography_stage: Motor = tomography_stage,
+    detector: AravisDetector = tomography_detector,
+    stage: XThetaStage = tomography_stage,
+    state: TomographyState = tomography_state,
     pmac: PmacIO = pmac,
     pandabrick: HDFPanda = pandabrick,
     number_of_projections: NumProjections = 360,
-    angular_range: float = 360.0,
-    start_angle: float = 0.0,
-    exposure_time: float = 0.1,
+    exposure_time: ExposureTime = 0.1,
     metadata: dict[str, Any] | None = None,
     *,
     scan_type: ScanType,
 ) -> MsgGenerator[None]:
-    """Tomography plan intended for use in Visr demonstrations to visitors.
-    Takes number_of_projections evenly spaced over angular_range from start_angle,
-    then winds the stage back to start_angle.
+    """Tomography scan for ViSR demonstrations to visitors.
+
+    Takes darks and flats, then rotates the sample through a full turn taking
+    number_of_projections evenly spaced projections. Afterwards the rotation stage
+    is wound back to its start angle, whether the scan succeeded or failed.
+
+    Args:
+        state: Moves the sample and flip mirrors into place for each image type.
+            Its sample in/out positions are set to SAMPLE_IN_BEAM_H and
+            SAMPLE_OUT_OF_BEAM_H.
+        number_of_projections: Number of projections over the full turn, from 30
+            to 1440.
+        exposure_time: Detector exposure per image, in seconds, from 0.001 to 1.
+            Darks and flats are exposed for the same time as the projections. A
+            fly scan takes each projection as fast as the detector and the
+            rotation motor allow, whatever the exposure, so a short exposure
+            reduces motion blur rather than speeding the scan up beyond them.
+        metadata: Added to every run.
+        scan_type: FLY rotates continuously, triggering the detector as it goes.
+            STEP stops at each angle to take each projection.
     """
-    angular_step = angular_range / number_of_projections
-    last_angle = start_angle + angular_range - angular_step
-    spec = Line(tomography_stage, start_angle, last_angle, number_of_projections)  # type: ignore
-
-    # PMAC handles the run-up, but move to the nominal start first so a failure
-    # here is reported before the trajectory is built.
-    yield from bps.mv(tomography_stage, start_angle, group="initial_move")
-
-    def wind_back() -> MsgGenerator[None]:
-        # unwind to leave the stage where the next scan expects it.
-        # currently this winds back the full rotation but should look
-        # into changing it so that we just advance one step to the
-        # beginning again and reset the angle to 0?
-        yield from bps.mv(tomography_stage, start_angle, group="wind_back")
-
-    yield from bpp.finalize_wrapper(
-        tomography(
-            light_source,
-            tomography_detector=tomography_detector,
-            tomography_stage=tomography_stage,
-            pmac=pmac,
-            pandabrick=pandabrick,
-            exposure_time=exposure_time,
-            spec=spec,
-            metadata=metadata,
-            scan_type=scan_type,
-        ),
-        wind_back,
+    # ---- set the rig's sample positions --------------------------------------
+    yield from bps.mv(
+        *(state.sample_in_h, SAMPLE_IN_BEAM_H),
+        *(state.sample_out_h, SAMPLE_OUT_OF_BEAM_H),
+        group="sample_positions",
     )
+
+    # ---- set up detector and stage -------------------------------------------
+    yield from _setup_detector(detector, exposure_time)
+    yield from load_settings(
+        device=stage,
+        design_name="tomography_stage_baseline",
+        whitelist_pvs=STAGE_WHITELIST,
+    )
+
+    # ---- define projections and move to start --------------------------------
+    spec = _projection_spec(stage, number_of_projections, ANGULAR_RANGE, START_ANGLE)
+    frame_period: float | None = None
+    if scan_type == ScanType.FLY:
+        # Worked out before anything is acquired, so a bad max_velocity fails
+        # before the darks and flats rather than after them
+        max_velocity = yield from bps.rd(stage.theta.max_velocity)
+        angular_step = ANGULAR_RANGE / number_of_projections
+        frame_period = _fly_frame_period(exposure_time, angular_step, max_velocity)
+        LOGGER.info(
+            "Fly scan: %.4f s per projection, rotating at %.2f deg/s.",
+            frame_period,
+            angular_step / frame_period,
+        )
+    yield from bps.mv(stage.theta, START_ANGLE, group="initial_move")
+
+    # ---- define how projections are acquired ---------------------------------
+    def acquire_projections(run_metadata: dict[str, Any]) -> MsgGenerator[None]:
+        """Acquire projections over spec, by fly or step scan."""
+        run_metadata = {
+            **run_metadata,
+            "spec": serialize_spec(spec),
+            ROTATION_ANGLE_KEY: (
+                PANDA_THETA_DATASET if scan_type == ScanType.FLY else stage.theta.name
+            ),
+        }
+
+        if scan_type == ScanType.FLY:
+            assert frame_period is not None  # worked out above for fly scans
+            LOGGER.info("Performing a tomography fly scan.")
+            yield from fly_scan(
+                spec,
+                detector,
+                pmac=pmac,
+                pandabrick=pandabrick,
+                # fly_scan exposes for exposure_time - detector_deadtime, so
+                # passing the frame period and the gap between exposures gives
+                # the requested exposure
+                exposure_time=frame_period,
+                detector_deadtime=frame_period - exposure_time,
+                detector_trigger=DETECTOR_TRIGGER,
+                detector_trigger_source=DETECTOR_TRIGGER_SOURCE,
+                pandabrick_whitelist=PANDA_WHITELIST,
+                plan_name="tomography_fly_scan",
+                metadata=run_metadata,
+            )
+        elif scan_type == ScanType.STEP:
+            LOGGER.info("Performing a tomography step scan.")
+            yield from spec_scan(
+                {detector, stage},
+                spec,  # type: ignore
+                metadata=run_metadata,
+            )
+        else:
+            raise ValueError(f"Unsupported scan type: {scan_type}")
+
+    # ---- run tomography, then wind back --------------------------------------
+    yield from bpp.finalize_wrapper(
+        _tomography(
+            state,
+            [
+                darks([detector], NUM_DARKS),
+                flats([detector], NUM_FLATS),
+                projections(acquire_projections),
+            ],
+            image_data_key=detector.name,
+            metadata=metadata,
+        ),
+        _wind_back(stage, START_ANGLE),
+    )
+
+
+def move_in_bath(stage: XThetaStage = tomography_stage) -> MsgGenerator[None]:
+    """Lower the sample into the liquid bath, out of the beam."""
+    yield from bps.mv(stage.x, SAMPLE_OUT_OF_BEAM_H, group="move_in_bath")
+
+
+def move_out_bath(stage: XThetaStage = tomography_stage) -> MsgGenerator[None]:
+    """Lift the sample out of the liquid bath."""
+    yield from bps.mv(stage.x, SAMPLE_OUT_OF_BATH_H, group="move_out_bath")
